@@ -1737,6 +1737,31 @@ async function doCheckin(at) {
   return { state: 'error', code: json?.code, msg: json?.msg };
 }
 
+/** 积分余额：多套餐包聚合（官方客户端同款 summary 口径；注意此接口不在 /v2 下） */
+async function resourceCredits(at) {
+  const { status, json } = await wbFetch('/billing/meter/get-user-resource-summary', {
+    method: 'POST',
+    headers: authHeader(at),
+    body: '{}',
+  });
+  if (json?.code !== 0 || !json?.data) {
+    throw new Error(`查询余额失败 HTTP ${status}${json?.msg ? '：' + json.msg : ''}`);
+  }
+  const pkgs = Array.isArray(json.data.Packages) ? json.data.Packages : [];
+  let remain = 0;
+  let total = 0;
+  for (const p of pkgs) {
+    remain += Number(p.CycleRemainCapacity || 0);
+    total += Number(p.CycleTotalCapacity || 0);
+  }
+  return {
+    remain: Math.round(remain * 100) / 100,
+    total: Math.round(total * 100) / 100,
+    packages: pkgs.length,
+    paid: !!json.data.IsPaidUser,
+  };
+}
+
 /* ------------------------------------------------------------------ */
 /* 单个账号的完整签到流程                                               */
 /* ------------------------------------------------------------------ */
@@ -1747,7 +1772,8 @@ async function signinOne(env, acct, { force = false } = {}) {
 
   // 今天已成功过、且没要求强制，直接跳过（省一次请求，也避免无谓刷新）
   if (!force && acct.lastOkDate === today && acct.lastState !== 'error') {
-    return { id: acct.id, label: acct.label, state: 'skipped', msg: '今日已完成' };
+    return { id: acct.id, label: acct.label, state: 'skipped', msg: '今日已完成',
+      credits: acct.credits ?? null };
   }
 
   let tokens;
@@ -1796,6 +1822,18 @@ async function signinOne(env, acct, { force = false } = {}) {
   acct.streak = streak;
   acct.total = total;
 
+  // 顺手刷新积分余额（失败不影响签到结果）
+  try {
+    const bal = await resourceCredits(tokens.accessToken);
+    if (bal) {
+      acct.credits = bal.remain;
+      acct.creditsTotal = bal.total;
+      acct.creditsAt = now;
+    }
+  } catch {
+    /* 余额查询失败忽略 */
+  }
+
   if (result.state === 'error') {
     acct.lastState = 'error';
     acct.lastMsg = `签到失败 code=${result.code} ${result.msg ?? ''}`;
@@ -1817,6 +1855,7 @@ async function signinOne(env, acct, { force = false } = {}) {
     msg: acct.lastMsg,
     streak,
     total,
+    credits: acct.credits ?? null,
   };
 }
 
@@ -1909,6 +1948,9 @@ async function handleList(request, env) {
       streak: a.streak ?? null,
       total: a.total ?? null,
       totalSigned: a.totalSigned ?? 0,
+      credits: typeof a.credits === 'number' ? a.credits : null,
+      creditsTotal: typeof a.creditsTotal === 'number' ? a.creditsTotal : null,
+      creditsAt: a.creditsAt ?? null,
       // 永远不返回令牌，连指纹都不给
     });
   }
@@ -1966,6 +2008,32 @@ async function handleRun(request, env, force) {
   return json(summary);
 }
 
+/** 只查余额，不签到：刷新令牌后读 summary，结果落盘供列表显示 */
+async function handleCredits(request, env) {
+  const list = await listAccounts(env);
+  const results = [];
+  for (const meta of list) {
+    const acct = await getAccount(env, meta.id);
+    if (!acct) continue;
+    try {
+      const tokens = await refreshTokens(acct.refreshToken);
+      acct.refreshToken = tokens.refreshToken;
+      acct.tokenRefreshedAt = Date.now();
+      const bal = await resourceCredits(tokens.accessToken);
+      if (!bal) throw new Error('接口未返回余额');
+      acct.credits = bal.remain;
+      acct.creditsTotal = bal.total;
+      acct.creditsAt = Date.now();
+      await putAccount(env, acct);
+      results.push({ id: acct.id, label: acct.label, ok: true,
+        credits: bal.remain, total: bal.total, packages: bal.packages, paid: bal.paid });
+    } catch (e) {
+      results.push({ id: acct.id, label: acct.label, ok: false, error: e.message });
+    }
+  }
+  return json({ count: results.length, results });
+}
+
 const PAGE = '<!DOCTYPE html><meta charset="utf-8"><title>控制台</title><p>控制台在根路径 <a href="/">/</a>。</p>';
 
 /* ------------------------------------------------------------------ */
@@ -2002,6 +2070,7 @@ const __mod = {
       if (path === '/api/login/poll' && method === 'GET') return handleLoginPoll(request, env);
       if (path === '/api/remove' && method === 'POST') return handleRemove(request, env);
       if (path === '/api/rename' && method === 'POST') return handleRename(request, env);
+      if (path === '/api/balance' && method === 'POST') return handleCredits(request, env);
       if (path === '/api/run' && method === 'POST') {
         const force = url.searchParams.get('force') === '1';
         return handleRun(request, env, force);
@@ -3132,9 +3201,9 @@ async function runAll(env, origin, force) {
 }
 
 /* ------------------------------------------------------------------ */
-/* 签到结果通知：Telegram / QQ 官方机器人                              */
+/* 签到结果通知：Telegram / QQ 官方机器人 / 钉钉自定义机器人              */
 /*                                                                     */
-/* 三个渠道都靠环境变量开关，配了哪个发哪个；全部没配就静默跳过。          */
+/* 每个渠道独立开关，配了哪个发哪个；全部没配就静默跳过。                 */
 /* 通知失败只记在返回值的 notifyError 里，绝不影响签到本身。              */
 /* ------------------------------------------------------------------ */
 
@@ -3287,6 +3356,9 @@ function envNotifyDefaults(env) {
     cfg.qq = { enabled: true, appId: s('QQ_APP_ID'), secret: s('QQ_APP_SECRET'),
       openid: s('QQ_OPENID'), sandbox: /^(1|true|yes)$/i.test(s('QQ_SANDBOX')) };
   }
+  if (s('DINGTALK_WEBHOOK')) {
+    cfg.dingtalk = { enabled: true, webhook: s('DINGTALK_WEBHOOK'), secret: s('DINGTALK_SECRET') };
+  }
   return cfg;
 }
 
@@ -3371,6 +3443,13 @@ async function notifyChannels(env) {
     };
   }
 
+  // 只接受钉钉官方域名，避免把 Worker 当成任意地址的转发器
+  const d = cfg.dingtalk || {};
+  const dw = str(d.webhook);
+  if (d.enabled !== false && /^https:\/\/([a-z0-9-]+\.)*dingtalk\.com\/robot\/send\?/i.test(dw)) {
+    ch.dingtalk = { webhook: dw, secret: str(d.secret) };
+  }
+
   return ch;
 }
 
@@ -3380,6 +3459,7 @@ async function notifyConfigForUi(env) {
   const mask = (v) => (v ? '已配置 ·' + String(v).slice(-4) : '');
   const t = cfg.telegram || {};
   const q = cfg.qq || {};
+  const d = cfg.dingtalk || {};
   return {
     // 明文字段：这个接口要 admin token 才能调，方便用户下次打开核对/修改
     telegram: { enabled: t.enabled !== false, token: t.token || '', chatId: t.chatId || '', tokenSet: !!t.token },
@@ -3387,6 +3467,10 @@ async function notifyConfigForUi(env) {
       enabled: q.enabled !== false,
       appId: q.appId || '', secret: q.secret || '', secretSet: !!q.secret,
       openid: q.openid || '', sandbox: !!q.sandbox,
+    },
+    dingtalk: {
+      enabled: d.enabled !== false,
+      webhook: d.webhook || '', secret: d.secret || '', secretSet: !!d.secret,
     },
     fromEnv: !(await kvFor(env, 'notify:').get(NOTIFY_KEY)),
   };
@@ -3453,6 +3537,29 @@ async function sendQQ(cfg, text) {
   }
 }
 
+/* ---- 钉钉自定义机器人 ---- */
+async function sendDingTalk(cfg, text) {
+  let url = cfg.webhook;
+  if (cfg.secret) {
+    // 加签：sign = base64(HMAC-SHA256(timestamp + "\n" + secret, secret))
+    const ts = String(Date.now());
+    const enc = new TextEncoder();
+    const key = await crypto.subtle.importKey(
+      'raw', enc.encode(cfg.secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']
+    );
+    const sig = await crypto.subtle.sign('HMAC', key, enc.encode(ts + '\n' + cfg.secret));
+    const sign = encodeURIComponent(btoa(String.fromCharCode(...new Uint8Array(sig))));
+    url += (url.includes('?') ? '&' : '?') + 'timestamp=' + ts + '&sign=' + sign;
+  }
+  const r = await notifyFetch(url, {
+    headers: { 'content-type': 'application/json' },
+    body: { msgtype: 'text', text: { content: text } },
+  });
+  if (r.status >= 400 || (typeof r.json.errcode === 'number' && r.json.errcode !== 0)) {
+    throw new Error('钉钉发送失败 HTTP ' + r.status + '：' + (r.json.errmsg || r.text.slice(0, 140)));
+  }
+}
+
 /* ---- 汇总文本 ---- */
 const PLATFORM_LABEL = { trae: 'Trae', wb: 'WorkBuddy', qoder: 'Qoder' };
 
@@ -3509,12 +3616,13 @@ function formatReport(result) {
 
 async function notifyRun(env, result) {
   const ch = await notifyChannels(env);
-  if (!ch.telegram && !ch.qq) return { skipped: true };
+  if (!ch.telegram && !ch.qq && !ch.dingtalk) return { skipped: true };
 
   const text = formatReport(result);
   const jobs = [];
   if (ch.telegram) jobs.push(sendTelegram(ch.telegram, text).then(() => null, (e) => 'Telegram：' + (e.message || e)));
   if (ch.qq) jobs.push(sendQQ(ch.qq, text).then(() => null, (e) => 'QQ：' + (e.message || e)));
+  if (ch.dingtalk) jobs.push(sendDingTalk(ch.dingtalk, text).then(() => null, (e) => '钉钉：' + (e.message || e)));
 
   const errors = (await Promise.all(jobs)).filter(Boolean);
   return errors.length ? { errors } : { ok: true, channels: Object.keys(ch) };
@@ -3525,7 +3633,7 @@ async function notifyRun(env, result) {
 /* ------------------------------------------------------------------ */
 
 /* 页面版本号：改这个就能确认线上跑的是不是新代码（问「改了怎么没生效」时先看它） */
-const BUILD = '2026-11-02';
+const BUILD = '2026-12-14';
 
 const PAGE = `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -3867,6 +3975,7 @@ const PAGE = `<!DOCTYPE html>
         <div class="col">
           <div class="card actions">
             <button class="pri" data-run="wb">立即签到</button>
+            <button data-balance="wb">查余额</button>
             <button data-refresh="wb">刷新</button>
             <div class="err" id="err-wb"></div>
           </div>
@@ -4092,7 +4201,7 @@ function renderWb(d){
   $('#lastRun-wb').textContent = lastRunOf(d.accounts);
   $('#cntWb').textContent = d.accounts.filter(function(a){ return a.signedToday; }).length + '/' + d.accounts.length;
   if(!d.accounts.length){ box.innerHTML = '<div class="empty">还没有账号，右侧扫码添加</div>'; return; }
-  box.innerHTML = '<table><thead><tr><th>备注</th><th>状态</th><th>连签</th><th>本期</th><th>上次运行</th><th></th></tr></thead><tbody>'
+  box.innerHTML = '<table><thead><tr><th>备注</th><th>状态</th><th>连签</th><th>本期</th><th>余额</th><th>上次运行</th><th></th></tr></thead><tbody>'
     + d.accounts.map(function(a){
         var m = msgWb(a);
         return '<tr>'
@@ -4101,6 +4210,8 @@ function renderWb(d){
             + (m ? '<div class="hint" style="margin:2px 0 0">' + esc(m) + '</div>' : '') + '</td>'
           + '<td class="num" data-label="连签">' + (a.streak==null ? '—' : a.streak + ' 天') + '</td>'
           + '<td class="num" data-label="本期">' + fmt(a.total) + '</td>'
+          + '<td class="num" data-label="余额" title="' + (a.creditsAt ? '更新于 ' + esc(new Date(a.creditsAt + 8*3600e3).toISOString().replace('T',' ').slice(5,16)) : '点上方「查余额」刷新') + '">'
+            + fmt(a.credits) + (a.creditsTotal != null && a.creditsTotal !== a.credits ? '<span class="hint" style="display:block">/ ' + fmt(a.creditsTotal) + '</span>' : '') + '</td>'
           + '<td class="time" data-label="上次运行">' + (a.lastRun ? esc(a.lastRun.replace('T',' ').slice(5,16)) : '—') + '</td>'
           + '<td data-label="操作"><button data-del="wb|' + esc(a.id) + '">删除</button></td>'
           + '</tr>';
@@ -4496,6 +4607,11 @@ function nvOpen(){
     $('#qqSecret').value = qq.secret || '';
     $('#qqSecret').placeholder = 'AppSecret';
 
+    var dt = c.dingtalk || {};
+    $('#dtOn').checked = dt.enabled !== false;
+    $('#dtWebhook').value = dt.webhook || '';
+    $('#dtSecret').value = dt.secret || '';
+
     if(c.fromEnv){ $('#nvMsg').textContent = '当前读的是环境变量，保存后会改存到 KV。'; }
   }).catch(function(e){
     $('#nvMsg').textContent = String(e.message || e);
@@ -4515,6 +4631,11 @@ function nvPayload(){
       secret: $('#qqSecret').value.trim(),
       openid: $('#qqOpenid').value.trim(),
     },
+    dingtalk: {
+      enabled: $('#dtOn').checked,
+      webhook: $('#dtWebhook').value.trim(),
+      secret: $('#dtSecret').value.trim(),
+    },
   };
 }
 
@@ -4529,6 +4650,25 @@ document.querySelectorAll('[data-run]').forEach(function(b){
 });
 document.querySelectorAll('[data-refresh]').forEach(function(b){
   b.onclick = function(){ load(b.dataset.refresh); };
+});
+
+/* 查余额：只刷新令牌 + 读 summary，不触发签到 */
+document.querySelectorAll('[data-balance]').forEach(function(b){
+  b.onclick = function(){
+    var p = b.dataset.balance, box = $('#err-' + p);
+    b.disabled = true;
+    if(box) box.textContent = '查询余额中…';
+    api('/' + p + '/api/balance', { method:'POST', body:'{}' })
+      .then(function(d){
+        var bad = (d.results || []).filter(function(x){ return !x.ok; });
+        if(box) box.textContent = bad.length
+          ? '部分失败：' + bad.map(function(x){ return (x.label || '账号') + ' ' + (x.error || ''); }).join('；')
+          : '';
+        return load(p);
+      })
+      .catch(function(e){ if(box) box.textContent = String(e.message || e); })
+      .then(function(){ b.disabled = false; });
+  };
 });
 
 /* 页面挂着过夜也能自动翻篇：只在日期真的变了才重新拉列表 */
@@ -4578,6 +4718,13 @@ if(saved) login(saved);
           <p class="nv-tip" id="qqHelperNote">两条<b>分开执行</b>（PowerShell 5 不认 &amp;&amp;）。第二条里的 AppID / AppSecret 换成上面填的值；跑起来后 60 秒内给机器人发条私聊，终端会打印 <code>user_openid</code>。</p>
 
           <p class="nv-tip nv-warn">官方对「主动消息」有频次限制，超了会返回错误码。QQ 用户需要在 QQ 客户端机器人设置里打开「允许主动发送消息」。</p>
+        </section>
+
+        <section class="nv-sec">
+          <label class="nv-h"><input type="checkbox" id="dtOn"> 钉钉机器人</label>
+          <div class="nv-row"><span>Webhook</span><input id="dtWebhook" placeholder="https://oapi.dingtalk.com/robot/send?access_token=..." autocomplete="off"></div>
+          <div class="nv-row"><span>加签 Secret</span><input id="dtSecret" type="text" placeholder="SEC 开头；没开加签就留空" autocomplete="off"></div>
+          <p class="nv-tip">钉钉群 → 群设置 → 机器人 → 添加「自定义机器人」。安全设置选<b>加签</b>（把 SEC 开头的密钥填上面）或<b>自定义关键词</b>（建议填「签到」，汇总消息里一定包含它）。</p>
         </section>
 
       </div>
@@ -4740,6 +4887,11 @@ export default {
 
         const tIn = body.telegram || {};
         const qIn = body.qq || {};
+        const dIn = body.dingtalk || {};
+        const dw = String(dIn.webhook ?? '').trim();
+        if (dw && !/^https:\/\/([a-z0-9-]+\.)*dingtalk\.com\/robot\/send\?/i.test(dw)) {
+          return json({ error: '钉钉 Webhook 必须是 https://oapi.dingtalk.com/robot/send?access_token=... 这样的官方地址' }, 400);
+        }
 
         const cfg = {
           telegram: {
@@ -4754,6 +4906,11 @@ export default {
             openid: String(qIn.openid ?? '').trim(),
             sandbox: !!qIn.sandbox,
           },
+          dingtalk: {
+            enabled: dIn.enabled !== false,
+            webhook: pick(dIn, 'webhook', prev.dingtalk),
+            secret: pick(dIn, 'secret', prev.dingtalk),
+          },
         };
         await saveNotifyConfig(env, cfg);
 
@@ -4767,7 +4924,7 @@ export default {
         if (!a.ok) return a.res;
         const ch = await notifyChannels(env);
         if (!Object.keys(ch).length) {
-          return json({ error: '还没有配置通知渠道：先在页面里把 Telegram 或 QQ 机器人填好' }, 400);
+          return json({ error: '还没有配置通知渠道：先在页面里把 Telegram、QQ 机器人或钉钉机器人填好' }, 400);
         }
         const demo = {
           at: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
