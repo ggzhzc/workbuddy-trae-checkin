@@ -1737,15 +1737,15 @@ async function doCheckin(at) {
   return { state: 'error', code: json?.code, msg: json?.msg };
 }
 
-/** 积分余额：多套餐包聚合（官方客户端同款 summary 口径） */
+/** 积分余额：多套餐包聚合（官方客户端同款 summary 口径；注意此接口不在 /v2 下） */
 async function resourceCredits(at) {
-  const { json } = await wbFetch('/v2/billing/meter/get-user-resource-summary', {
+  const { status, json } = await wbFetch('/billing/meter/get-user-resource-summary', {
     method: 'POST',
     headers: authHeader(at),
     body: '{}',
   });
   if (json?.code !== 0 || !json?.data) {
-    throw new Error(`查询余额失败 code=${json?.code ?? '?'} ${json?.msg ?? ''}`.trim());
+    throw new Error(`查询余额失败 HTTP ${status}${json?.msg ? '：' + json.msg : ''}`);
   }
   const pkgs = Array.isArray(json.data.Packages) ? json.data.Packages : [];
   let remain = 0;

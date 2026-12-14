@@ -85,7 +85,7 @@ btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))
 ### 积分余额
 
 - **Trae**：列表直接显示官网余额（连签、本次到账也在同一行）。
-- **WorkBuddy**：「余额」列是官网剩下的积分——每轮签到会顺手刷新一次，也可以点「查余额」立刻拉。数字由 `POST /v2/billing/meter/get-user-resource-summary` 返回的多套餐包聚合而来（剩余 / 总量），和官方客户端同一个口径；鼠标悬停能看到刷新时间和总量。
+- **WorkBuddy**：「余额」列是官网剩下的积分——每轮签到会顺手刷新一次，也可以点「查余额」立刻拉。数字由 `POST /billing/meter/get-user-resource-summary` 返回的多套餐包聚合而来（剩余 / 总量），和官方客户端同一个口径；鼠标悬停能看到刷新时间和总量。
 - **Qoder**：官方接口只返回「今天能领多少、领没领」，**查不到余额**，所以只有「本次 / 累计」，没有余额列。
 
 > 「累计」仍是本工具自己记的领取量；只有 WorkBuddy 的「余额」是官网真实剩余额度。
