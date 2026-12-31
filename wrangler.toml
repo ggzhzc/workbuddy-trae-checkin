@@ -1,0 +1,17 @@
+# Cloudflare Workers 自动克隆部署配置（Connect to Git / Workers Builds）
+# 部署前把下面的 KV 命名空间 ID 换成你自己的：
+# Cloudflare Dashboard → Storage & Databases → KV → 对应命名空间 → 复制 ID
+name = "signin-all"
+main = "worker.js"
+compatibility_date = "2026-12-31"
+workers_dev = true
+
+[[kv_namespaces]]
+binding = "KV"
+id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+
+[triggers]
+crons = ["10 0 * * *", "20 2 * * *"]
+
+[observability]
+enabled = true
