@@ -16,24 +16,22 @@
 
 ## 一、部署
 
-### 方式一：GitHub Actions 自动部署（推荐）
+### 方式一：Cloudflare 自动克隆部署（推荐）
 
-仓库已带 `.github/workflows/deploy.yml`：推送到 `main` / `master`，或在 Actions 页面手动点 **Run workflow**，就会自动创建/复用 KV 命名空间、写入 `wrangler.toml`、部署 Worker，并同步 Secret。
+仓库根目录已带 `wrangler.toml`，推送到 `main` 后 Cloudflare 会自动克隆并部署。
 
-到 GitHub 仓库 **Settings → Secrets and variables → Actions** 添加：
+1. [Cloudflare Dashboard](https://dash.cloudflare.com/) → **Workers & Pages** → **Create** → **Import a repository**（连接到 GitHub 仓库）
+2. 先到 **Storage & Databases → KV** 建一个命名空间，把它的 ID 填进 `wrangler.toml` 的 `id`（`REPLACE_WITH_YOUR_KV_NAMESPACE_ID`）
+3. 如果 Worker 名称不是 `signin-all`，把 `wrangler.toml` 的 `name` 一并改掉
+4. 在 Worker 的 **Settings → Variables and Secrets** 里配置：
 
 | 名称 | 必填 | 说明 |
 | --- | --- | --- |
-| `CLOUDFLARE_API_TOKEN` | 是 | Cloudflare 控制台 → My Profile → API Tokens → Create Token，权限选 `Edit Cloudflare Workers` |
-| `CLOUDFLARE_ACCOUNT_ID` | 是 | Cloudflare 控制台 Workers 页面右侧的 Account ID |
 | `MASTER_KEY` | 是 | 32 字节随机值的 base64，用来加密所有令牌（生成方式见下） |
 | `ADMIN_TOKEN` | 是 | 你自己定的**页面登录密码** |
 | `CRON_SECRET` | 否 | `/cron` 外部定时口令，不填会回落到 `ADMIN_TOKEN` |
-| `CF_KV_NAMESPACE_ID` | 否 | 已有 KV 命名空间时可直接指定，不填则自动查找/创建 `signin-all-kv` |
 
-可选仓库变量（Settings → Secrets and variables → Actions → Variables）：`WORKER_NAME`，不填默认 `signin-all`。
-
-> 自动部署会在每次部署后把 `MASTER_KEY` / `ADMIN_TOKEN` / `CRON_SECRET` 重新写入 Worker Secret，所以改 GitHub Secret 后重跑一次即可同步。
+> `wrangler.toml` 里已经配好 `KV` 绑定和两条 Cron（`10 0 * * *`、`20 2 * * *`），不用再在面板里手动加。
 
 ### 方式二：Cloudflare 网页控制台手动部署
 
