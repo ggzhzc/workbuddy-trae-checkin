@@ -18,12 +18,11 @@
 
 ### 方式一：Cloudflare 自动克隆部署（推荐）
 
-仓库根目录已带 `wrangler.toml`，推送到 `main` 后 Cloudflare 会自动克隆并部署。
+仓库根目录已带 `wrangler.toml`（`name = 'checkin'`），推送到 `main` 后 Cloudflare 会自动克隆并部署。
 
 1. [Cloudflare Dashboard](https://dash.cloudflare.com/) → **Workers & Pages** → **Create** → **Import a repository**（连接到 GitHub 仓库）
-2. 先到 **Storage & Databases → KV** 建一个命名空间，把它的 ID 填进 `wrangler.toml` 的 `id`（`REPLACE_WITH_YOUR_KV_NAMESPACE_ID`）
-3. 如果 Worker 名称不是 `signin-all`，把 `wrangler.toml` 的 `name` 一并改掉
-4. 在 Worker 的 **Settings → Variables and Secrets** 里配置：
+2. Worker 名称设为 `checkin`（与 `wrangler.toml` 一致）
+3. 在 Worker 的 **Settings → Variables and Secrets** 里配置：
 
 | 名称 | 必填 | 说明 |
 | --- | --- | --- |
@@ -31,7 +30,7 @@
 | `ADMIN_TOKEN` | 是 | 你自己定的**页面登录密码** |
 | `CRON_SECRET` | 否 | `/cron` 外部定时口令，不填会回落到 `ADMIN_TOKEN` |
 
-> `wrangler.toml` 里已经配好 `KV` 绑定和两条 Cron（`10 0 * * *`、`20 2 * * *`），不用再在面板里手动加。
+> KV 绑定（`KV`）和 Cron（`10 0 * * *`、`20 2 * * *`）在 Cloudflare 面板里配置。
 
 ### 方式二：Cloudflare 网页控制台手动部署
 
