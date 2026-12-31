@@ -1,2 +1,4 @@
 # wrangler.toml
 name = 'checkin'
+main = 'worker.js'
+compatibility_date = '2026-12-31'
