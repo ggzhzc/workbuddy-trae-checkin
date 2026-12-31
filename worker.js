@@ -1172,22 +1172,24 @@ async function exchangeAuthCode({ authCode, verifier, device, clientId, platform
     for (const h of reg.authHosts) if (!hosts.includes(h)) hosts.push(h);
     const errors = [];
     for (const h of hosts) {
-      for (const [tag, body] of [
-        ['GlobalAuthCode', { ClientID: clientId, AuthCode: authCode, CodeVerifier: verifier, DeviceID: dev.DeviceID, PlatformCode: platform }],
-        ['GlobalCode', { ClientID: clientId, Code: authCode, CodeVerifier: verifier, DeviceID: dev.DeviceID, PlatformCode: platform }],
-      ]) {
-        const r = await traeFetch(h + EP.globalExchange, {
-          method: 'POST',
-          headers: baseHeaders,
-          body: JSON.stringify(body),
-        });
-        const refreshToken = deepFind(r.json, REFRESH_KEYS);
-        const accessToken = deepFind(r.json, ACCESS_KEYS);
-        if (refreshToken) {
-          return { tokens: { refreshToken, accessToken }, tag, name: pickNickname(r.json) || nicknameFromJwt(accessToken) };
-        }
-        errors.push(`${tag}: ${describeExchangeErr(r.json, r.text, r.status)}`);
+      const body = JSON.stringify({
+        ClientID: clientId,
+        AuthCode: authCode,
+        CodeVerifier: verifier,
+        DeviceInfo: dev,
+        IDEVersion: reg.appVersion,
+      });
+      const r = await traeFetch(h + EP.exchange, {
+        method: 'POST',
+        headers: { ...baseHeaders, 'x-cloudide-token': '' },
+        body,
+      });
+      const refreshToken = deepFind(r.json, REFRESH_KEYS);
+      const accessToken = deepFind(r.json, ACCESS_KEYS);
+      if (refreshToken) {
+        return { tokens: { refreshToken, accessToken }, tag: 'GlobalDeviceInfo', name: pickNickname(r.json) || nicknameFromJwt(accessToken) };
       }
+      errors.push(`GlobalDeviceInfo(${h}): ${describeExchangeErr(r.json, r.text, r.status)}`);
     }
     throw new Error('登录失败 → ' + errors.join(' | '));
   }
