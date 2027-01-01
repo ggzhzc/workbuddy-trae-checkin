@@ -200,7 +200,7 @@ schtasks /Create /SC DAILY /ST 08:10 /TN "签到" /TR "curl.exe -s -X POST https
 
 ## 五、签到结果通知
 
-点顶栏「通知」打开配置，可以添加**多个机器人**（Telegram / QQ / Bark / 元宝机器人各自独立），每个机器人单独选「汇报账号」：全部账号，或只汇报勾选的账号（例如 1 号 bot 只报 #1，2 号 bot 报 #2 #3 #4）。填完点「发测试」就能立刻验证。
+点顶栏「通知」打开配置，可以添加**多个机器人**（Telegram / QQ / Bark / 元宝机器人 / Email / MCP Webhook 各自独立），每个机器人单独选「汇报账号」：全部账号，或只汇报勾选的账号（例如 1 号 bot 只报 #1，2 号 bot 报 #2 #3 #4）。填完点「发测试」就能立刻验证。
 
 ![通知设置：Telegram 与 QQ 机器人，密钥明文回显，下方是本机取 OpenID 的命令](screenshot-notify.png)
 
@@ -214,6 +214,20 @@ schtasks /Create /SC DAILY /ST 08:10 /TN "签到" /TR "curl.exe -s -X POST https
 ### Bark（iOS 推送）
 
 App Store 装 [Bark](https://apps.apple.com/app/bark-customed-notifications/id1403753865)，打开 App 首页复制推送地址里的那串 **Device Key** 填进页面；自建服务就把「服务器」改成自己的地址（默认 `https://api.day.app`）。
+
+### Email
+
+支持三种发信方式：
+
+- **Resend API**：填 [resend.com](https://resend.com) 的 API Key、发件人（需已验证域名，未填默认 `onboarding@resend.dev`）和收件人。
+- **Cloudflare 邮件绑定**：在 Cloudflare 配置 Email Routing，给 Worker 绑定变量名为 `SEND_EMAIL` 的 send_email 绑定，发件人用已验证域名邮箱。
+- **SMTP**：填主机、端口（465 TLS / 587 STARTTLS，Cloudflare 禁止 25 端口）、账号、密码和加密方式。
+
+### MCP / Webhook
+
+填一个 HTTP(S) 地址（可选 Bearer Token），每次签到汇总会 POST JSON `{ event: "checkin", title, text, at }` 到该地址。
+
+Worker 同时提供 MCP Server 端点 `POST /mcp`（Streamable HTTP JSON-RPC），需带管理员 Token（`Authorization: Bearer <ADMIN_TOKEN>`），提供 `list_accounts`、`run_checkin`、`list_notify_bots` 三个工具。
 
 ### 元宝机器人
 

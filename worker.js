@@ -3412,6 +3412,124 @@ async function runAll(env, origin, force) {
 }
 
 /* ------------------------------------------------------------------ */
+/* MCP Server（/mcp，Streamable HTTP JSON-RPC）                         */
+/* ------------------------------------------------------------------ */
+
+const MCP_TOOLS = [
+  {
+    name: 'list_accounts',
+    description: '列出 Trae / WorkBuddy / Qoder 所有账号、签到状态与积分余额',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'run_checkin',
+    description: '立即执行三个平台签到并触发通知，返回签到结果',
+    inputSchema: {
+      type: 'object',
+      properties: { force: { type: 'boolean', description: '是否强制重新检查签到' } },
+    },
+  },
+  {
+    name: 'list_notify_bots',
+    description: '列出已配置的通知机器人（不含任何密钥）',
+    inputSchema: { type: 'object', properties: {} },
+  },
+];
+
+async function platformListAll(env) {
+  const out = {};
+  for (const [key, mod, e] of [
+    ['trae', Trae, traeEnv(env)],
+    ['wb', WorkBuddy, wbEnv(env)],
+    ['qoder', Qoder, qoderEnv(env)],
+  ]) {
+    try {
+      const req = new Request('https://internal/api/list', {
+        method: 'GET',
+        headers: { 'X-Admin-Token': String(env.ADMIN_TOKEN || '') },
+      });
+      const res = await mod.fetch(req, e, { waitUntil() {} });
+      out[key] = await res.json().catch(() => ({ error: 'HTTP ' + res.status }));
+    } catch (err) {
+      out[key] = { error: err.message || String(err) };
+    }
+  }
+  return out;
+}
+
+async function handleMcp(request, env, origin) {
+  if (request.method.toUpperCase() !== 'POST') {
+    return json({ error: 'MCP 端点只支持 POST' }, 405);
+  }
+  const a = requireAdmin(request, env);
+  if (!a.ok) return a.res;
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }, 400);
+  }
+  const handleOne = async (msg) => {
+    const hasId = msg && Object.prototype.hasOwnProperty.call(msg, 'id');
+    const id = hasId ? msg.id : null;
+    const methodName = String(msg?.method || '');
+    const params = msg?.params && typeof msg.params === 'object' ? msg.params : {};
+    if (!methodName) return { jsonrpc: '2.0', id, error: { code: -32600, message: 'Invalid Request' } };
+    if (!hasId) return null; // notification
+    if (methodName === 'initialize') {
+      return {
+        jsonrpc: '2.0', id,
+        result: {
+          protocolVersion: String(params.protocolVersion || '2025-03-26'),
+          capabilities: { tools: {} },
+          serverInfo: { name: 'checkin', version: BUILD },
+        },
+      };
+    }
+    if (methodName === 'ping') return { jsonrpc: '2.0', id, result: {} };
+    if (methodName === 'tools/list') return { jsonrpc: '2.0', id, result: { tools: MCP_TOOLS } };
+    if (methodName === 'tools/call') {
+      const name = String(params.name || '');
+      const args = params.arguments && typeof params.arguments === 'object' ? params.arguments : {};
+      try {
+        let result;
+        if (name === 'list_accounts') {
+          result = await platformListAll(env);
+        } else if (name === 'run_checkin') {
+          result = await runAll(env, origin, !!args.force);
+        } else if (name === 'list_notify_bots') {
+          const cfg = await loadNotifyConfig(env);
+          result = (cfg.bots || []).map((b) => ({
+            id: b.id, name: b.name, type: b.type, enabled: b.enabled !== false,
+            scope: b.scope === 'pick' ? 'pick' : 'all',
+            accountCount: Array.isArray(b.accountIds) ? b.accountIds.length : 0,
+          }));
+        } else {
+          return { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: '未知工具：' + name }], isError: true } };
+        }
+        return {
+          jsonrpc: '2.0', id,
+          result: { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }], isError: false },
+        };
+      } catch (e) {
+        return { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: String(e.message || e) }], isError: true } };
+      }
+    }
+    return { jsonrpc: '2.0', id, error: { code: -32601, message: 'Method not found: ' + methodName } };
+  };
+  if (Array.isArray(body)) {
+    const out = [];
+    for (const m of body) {
+      const r = await handleOne(m);
+      if (r) out.push(r);
+    }
+    return out.length ? json(out) : new Response(null, { status: 202 });
+  }
+  const r = await handleOne(body);
+  return r ? json(r) : new Response(null, { status: 202 });
+}
+
+/* ------------------------------------------------------------------ */
 /* 签到结果通知：Telegram / QQ 官方机器人                              */
 /*                                                                     */
 /* 三个渠道都靠环境变量开关，配了哪个发哪个；全部没配就静默跳过。          */
@@ -3691,6 +3809,27 @@ async function notifyChannels(env) {
       }
       return;
     }
+    if (b.type === 'email') {
+      const provider = b.provider === 'cf' ? 'cf' : b.provider === 'smtp' ? 'smtp' : 'resend';
+      if (str(b.to)) {
+        out.push({
+          id: str(b.id) || 'bot-' + (i + 1), name, type: 'email', scope, accountIds,
+          provider, to: str(b.to), from: str(b.from), apiKey: str(b.apiKey),
+          host: str(b.host), port: str(b.port), user: str(b.user), pass: str(b.pass),
+          tls: str(b.tls) || 'auto',
+        });
+      }
+      return;
+    }
+    if (b.type === 'mcp') {
+      if (str(b.url)) {
+        out.push({
+          id: str(b.id) || 'bot-' + (i + 1), name, type: 'mcp', scope, accountIds,
+          url: str(b.url), mcpToken: str(b.mcpToken),
+        });
+      }
+      return;
+    }
     if (str(b.token) && str(b.chatId)) {
       out.push({
         id: str(b.id) || 'bot-' + (i + 1), name, type: 'telegram', scope, accountIds,
@@ -3707,7 +3846,7 @@ async function notifyConfigForUi(env) {
   const bots = (cfg.bots || []).map((b, i) => ({
     id: String(b.id || 'bot-' + (i + 1)),
     name: String(b.name || (i + 1) + '号bot'),
-    type: b.type === 'qq' ? 'qq' : b.type === 'bark' ? 'bark' : b.type === 'yuanbao' ? 'yuanbao' : 'telegram',
+    type: ['qq', 'bark', 'yuanbao', 'email', 'mcp'].includes(b.type) ? b.type : 'telegram',
     enabled: b.enabled !== false,
     scope: b.scope === 'pick' ? 'pick' : 'all',
     accountIds: Array.isArray(b.accountIds) ? b.accountIds.map(String) : [],
@@ -3715,6 +3854,9 @@ async function notifyConfigForUi(env) {
     appId: b.appId || '', secret: b.secret || '', openid: b.openid || '', sandbox: !!b.sandbox,
     server: b.server || '', key: b.key || '',
     appKey: b.appKey || '', appSecret: b.appSecret || '',
+    provider: b.provider || 'resend', to: b.to || '', from: b.from || '',
+    apiKey: b.apiKey || '', host: b.host || '', port: b.port || '', user: b.user || '', pass: b.pass || '',
+    tls: b.tls || 'auto', url: b.url || '', mcpToken: b.mcpToken || '',
   }));
   return {
     bots,
@@ -3986,6 +4128,147 @@ async function yuanbaoPush(cfg, text) {
   });
 }
 
+/* ---- 邮件（Resend / Cloudflare send_email / SMTP） ---- */
+async function sendSmtpEmail(cfg, from, toList, subject, text) {
+  const host = String(cfg.host || '').trim();
+  const port = Number(cfg.port || 465);
+  const user = String(cfg.user || '').trim();
+  const pass = String(cfg.pass || '');
+  if (!host) throw new Error('SMTP 未填主机');
+  if (port === 25) throw new Error('Cloudflare 禁止连接 25 端口，请改用 465 / 587 或 Resend');
+  const tlsMode = cfg.tls && cfg.tls !== 'auto' ? cfg.tls : (port === 465 ? 'on' : port === 587 ? 'starttls' : 'off');
+  const { connect } = await import('cloudflare:sockets');
+  let socket = connect(
+    { hostname: host, port },
+    { secureTransport: tlsMode === 'on' ? 'on' : tlsMode === 'starttls' ? 'starttls' : 'off' }
+  );
+  let writer = socket.writable.getWriter();
+  let reader = socket.readable.getReader();
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+  let buffer = '';
+  async function readReply() {
+    const lines = [];
+    while (true) {
+      const idx = buffer.indexOf('\n');
+      if (idx < 0) {
+        const { value, done } = await reader.read();
+        if (done) throw new Error('SMTP 连接已关闭');
+        buffer += dec.decode(value, { stream: true });
+        continue;
+      }
+      const line = buffer.slice(0, idx).replace(/\r$/, '');
+      buffer = buffer.slice(idx + 1);
+      lines.push(line);
+      if (/^\d{3} /.test(line) || /^\d{3}$/.test(line)) {
+        const code = Number(line.slice(0, 3));
+        if (code >= 400) throw new Error('SMTP ' + code + '：' + (line.slice(4) || line));
+        return { code, line };
+      }
+    }
+  }
+  async function cmd(s) {
+    await writer.write(enc.encode(s + '\r\n'));
+    return await readReply();
+  }
+  try {
+    const greet = await readReply();
+    if (greet.code !== 220) throw new Error('SMTP 握手失败：' + greet.line);
+    let ehlo = await cmd('EHLO checkin.worker');
+    if (ehlo.code !== 250) throw new Error('SMTP EHLO 失败：' + ehlo.line);
+    if (tlsMode === 'starttls') {
+      const st = await cmd('STARTTLS');
+      if (st.code !== 220) throw new Error('SMTP STARTTLS 失败：' + st.line);
+      socket = socket.startTls();
+      writer = socket.writable.getWriter();
+      reader = socket.readable.getReader();
+      buffer = '';
+      ehlo = await cmd('EHLO checkin.worker');
+      if (ehlo.code !== 250) throw new Error('SMTP EHLO 失败：' + ehlo.line);
+    }
+    if (user && pass) {
+      const a1 = await cmd('AUTH LOGIN');
+      if (a1.code !== 334) throw new Error('SMTP 不支持 AUTH LOGIN：' + a1.line);
+      const a2 = await cmd(nvB64(enc.encode(user)));
+      if (a2.code !== 334) throw new Error('SMTP 账号被拒绝：' + a2.line);
+      const a3 = await cmd(nvB64(enc.encode(pass)));
+      if (a3.code !== 235) throw new Error('SMTP 登录失败：' + a3.line);
+    }
+    const mf = await cmd('MAIL FROM:<' + from + '>');
+    if (mf.code !== 250) throw new Error('SMTP MAIL FROM 失败：' + mf.line);
+    for (const to of toList) {
+      const rt = await cmd('RCPT TO:<' + to + '>');
+      if (rt.code !== 250 && rt.code !== 251) throw new Error('SMTP RCPT TO 失败：' + rt.line);
+    }
+    const d = await cmd('DATA');
+    if (d.code !== 354) throw new Error('SMTP DATA 失败：' + d.line);
+    const headers = [
+      'From: <' + from + '>',
+      'To: ' + toList.map((x) => '<' + x + '>').join(', '),
+      'Subject: =?UTF-8?B?' + nvB64(enc.encode(subject)) + '?=',
+      'MIME-Version: 1.0',
+      'Content-Type: text/plain; charset=UTF-8',
+      'Content-Transfer-Encoding: 8bit',
+      'Date: ' + new Date().toUTCString(),
+    ];
+    const body = String(text || '').replace(/\r?\n/g, '\r\n')
+      .split('\r\n').map((l) => (l.startsWith('.') ? '.' + l : l)).join('\r\n');
+    await writer.write(enc.encode(headers.join('\r\n') + '\r\n\r\n' + body + '\r\n.\r\n'));
+    const dr = await readReply();
+    if (dr.code !== 250) throw new Error('SMTP 发送失败：' + dr.line);
+    try { await cmd('QUIT'); } catch { /* ignore */ }
+  } finally {
+    try { await writer.close(); } catch { /* ignore */ }
+    try { socket.close(); } catch { /* ignore */ }
+  }
+}
+async function sendEmail(env, cfg, text) {
+  const lines = String(text || '').split('\n');
+  const subject = (lines.shift() || '签到完成').replace(/^[^\s]+\s*/, '').slice(0, 80) || '签到完成';
+  const body = lines.join('\n').trim() || subject;
+  const toList = String(cfg.to || '').split(/[\s,;]+/).filter(Boolean);
+  if (!toList.length) throw new Error('邮件未填收件人');
+  const from = String(cfg.from || '').trim();
+  if (cfg.provider === 'cf') {
+    const binding = env && env.SEND_EMAIL;
+    if (!binding || typeof binding.send !== 'function') {
+      throw new Error('未绑定 SEND_EMAIL（需在 Cloudflare 配置 Email Routing 并绑定到 Worker）');
+    }
+    if (!from) throw new Error('邮件未填发件人');
+    await binding.send({ from, to: toList.length === 1 ? toList[0] : toList, subject, text: body });
+    return;
+  }
+  if (cfg.provider === 'smtp') {
+    if (!from) throw new Error('邮件未填发件人');
+    await sendSmtpEmail(cfg, from, toList, subject, body);
+    return;
+  }
+  const apiKey = String(cfg.apiKey || '').trim();
+  if (!apiKey) throw new Error('Resend 未填 API Key');
+  const r = await notifyFetch('https://api.resend.com/emails', {
+    headers: { 'content-type': 'application/json', authorization: 'Bearer ' + apiKey },
+    body: { from: from || 'Checkin <onboarding@resend.dev>', to: toList, subject, text: body },
+  });
+  if (r.status >= 400) {
+    throw new Error('Resend 发送失败 HTTP ' + r.status + '：' + (r.json.message || r.text.slice(0, 120)));
+  }
+}
+
+/* ---- MCP / Webhook 通知 ---- */
+async function sendMcp(cfg, text) {
+  const url = String(cfg.url || '').trim();
+  if (!/^https?:\/\//i.test(url)) throw new Error('MCP 通知地址需为 http(s) URL');
+  const lines = String(text || '').split('\n');
+  const title = (lines[0] || '签到完成').replace(/^[^\s]+\s*/, '').slice(0, 80);
+  const headers = { 'content-type': 'application/json' };
+  if (cfg.mcpToken) headers.authorization = 'Bearer ' + cfg.mcpToken;
+  const r = await notifyFetch(url, {
+    headers,
+    body: { event: 'checkin', title, text: String(text || ''), at: new Date().toISOString() },
+  });
+  if (r.status >= 400) throw new Error('MCP 通知失败 HTTP ' + r.status + '：' + r.text.slice(0, 120));
+}
+
 /* ---- 汇总文本 ---- */
 const PLATFORM_LABEL = { trae: 'Trae', wb: 'WorkBuddy', qoder: 'Qoder' };
 
@@ -4089,6 +4372,8 @@ async function notifyRun(env, result) {
       if (bot.type === 'qq') await sendQQ(bot, text);
       else if (bot.type === 'bark') await sendBark(bot, text);
       else if (bot.type === 'yuanbao') await yuanbaoPush(bot, text);
+      else if (bot.type === 'email') await sendEmail(env, bot, text);
+      else if (bot.type === 'mcp') await sendMcp(bot, text);
       else await sendTelegram(bot, text);
       return null;
     } catch (e) {
@@ -5104,6 +5389,8 @@ function nvNewBot(){
     name: '', type: 'telegram', enabled: true, scope: 'all', accountIds: [],
     token: '', chatId: '', appId: '', secret: '', openid: '', sandbox: false,
     server: '', key: '', appKey: '', appSecret: '',
+    provider: 'resend', to: '', from: '', apiKey: '', host: '', port: '', user: '', pass: '', tls: 'auto',
+    url: '', mcpToken: '',
   };
 }
 
@@ -5114,7 +5401,8 @@ function nvEsc(s){
 }
 
 function nvBotHtml(b, idx){
-  var type = b.type === 'qq' ? 'qq' : b.type === 'bark' ? 'bark' : b.type === 'yuanbao' ? 'yuanbao' : 'telegram';
+  var type = ['qq','bark','yuanbao','email','mcp'].indexOf(b.type) >= 0 ? b.type : 'telegram';
+  var emProvider = b.provider === 'cf' ? 'cf' : b.provider === 'smtp' ? 'smtp' : 'resend';
   var acctHtml = nvAccounts.length
     ? nvAccounts.map(function(a){
         var on = (b.accountIds || []).indexOf(a.key) >= 0;
@@ -5124,7 +5412,7 @@ function nvBotHtml(b, idx){
   return '<section class="nv-bot" data-id="' + nvEsc(b.id) + '" data-idx="' + idx + '">'
     + '<div class="nv-bot-head">'
     +   '<input class="nv-bname" type="text" maxlength="40" placeholder="' + (idx + 1) + '号bot" value="' + nvEsc(b.name) + '">'
-    +   '<select class="nv-btype"><option value="telegram"' + (type === 'telegram' ? ' selected' : '') + '>Telegram</option><option value="qq"' + (type === 'qq' ? ' selected' : '') + '>QQ 机器人</option><option value="bark"' + (type === 'bark' ? ' selected' : '') + '>Bark (iOS)</option><option value="yuanbao"' + (type === 'yuanbao' ? ' selected' : '') + '>元宝机器人</option></select>'
+    +   '<select class="nv-btype"><option value="telegram"' + (type === 'telegram' ? ' selected' : '') + '>Telegram</option><option value="qq"' + (type === 'qq' ? ' selected' : '') + '>QQ 机器人</option><option value="bark"' + (type === 'bark' ? ' selected' : '') + '>Bark (iOS)</option><option value="yuanbao"' + (type === 'yuanbao' ? ' selected' : '') + '>元宝机器人</option><option value="email"' + (type === 'email' ? ' selected' : '') + '>Email</option><option value="mcp"' + (type === 'mcp' ? ' selected' : '') + '>MCP / Webhook</option></select>'
     +   '<label class="nv-bon"><input type="checkbox"' + (b.enabled !== false ? ' checked' : '') + '>启用</label>'
     +   '<button type="button" class="nv-bdel">删除</button>'
     + '</div>'
@@ -5145,6 +5433,24 @@ function nvBotHtml(b, idx){
     +   '<div class="nv-row"><span>AppID</span><input class="nv-yb-app" type="text" placeholder="元宝 App → 我的 Bot 里的 AppID" autocomplete="off" value="' + nvEsc(b.appKey) + '"></div>'
     +   '<div class="nv-row"><span>AppSecret</span><input class="nv-yb-sec" type="text" placeholder="对应的 AppSecret" autocomplete="off" value="' + nvEsc(b.appSecret) + '"></div>'
     + '</div>'
+    + '<div class="nv-em"' + (type === 'email' ? '' : ' hidden') + '>'
+    +   '<div class="nv-row"><span>发信方式</span><select class="nv-em-provider"><option value="resend"' + (emProvider === 'resend' ? ' selected' : '') + '>Resend API</option><option value="cf"' + (emProvider === 'cf' ? ' selected' : '') + '>Cloudflare 邮件绑定</option><option value="smtp"' + (emProvider === 'smtp' ? ' selected' : '') + '>SMTP</option></select></div>'
+    +   '<div class="nv-row"><span>收件人</span><input class="nv-em-to" type="text" placeholder="you@example.com，多个用逗号分隔" autocomplete="off" value="' + nvEsc(b.to) + '"></div>'
+    +   '<div class="nv-row"><span>发件人</span><input class="nv-em-from" type="text" placeholder="checkin@example.com" autocomplete="off" value="' + nvEsc(b.from) + '"></div>'
+    +   '<div class="nv-em-resend"' + (emProvider === 'resend' ? '' : ' hidden') + '><div class="nv-row"><span>API Key</span><input class="nv-em-key" type="text" placeholder="re_xxxxxxxx" autocomplete="off" value="' + nvEsc(b.apiKey) + '"></div></div>'
+    +   '<div class="nv-em-smtp"' + (emProvider === 'smtp' ? '' : ' hidden') + '>'
+    +     '<div class="nv-row"><span>SMTP 主机</span><input class="nv-em-host" type="text" placeholder="smtp.example.com" autocomplete="off" value="' + nvEsc(b.host) + '"></div>'
+    +     '<div class="nv-row"><span>端口</span><input class="nv-em-port" type="text" placeholder="465" autocomplete="off" value="' + nvEsc(b.port) + '"></div>'
+    +     '<div class="nv-row"><span>账号</span><input class="nv-em-user" type="text" placeholder="登录账号" autocomplete="off" value="' + nvEsc(b.user) + '"></div>'
+    +     '<div class="nv-row"><span>密码</span><input class="nv-em-pass" type="text" placeholder="密码或授权码" autocomplete="off" value="' + nvEsc(b.pass) + '"></div>'
+    +     '<div class="nv-row"><span>加密</span><select class="nv-em-tls"><option value="auto"' + ((b.tls || 'auto') === 'auto' ? ' selected' : '') + '>自动（465 TLS / 587 STARTTLS）</option><option value="on"' + (b.tls === 'on' ? ' selected' : '') + '>TLS</option><option value="starttls"' + (b.tls === 'starttls' ? ' selected' : '') + '>STARTTLS</option><option value="off"' + (b.tls === 'off' ? ' selected' : '') + '>不加密</option></select></div>'
+    +   '</div>'
+    +   '<div class="nv-em-cf"' + (emProvider === 'cf' ? '' : ' hidden') + '><p class="nv-tip">需要先在 Cloudflare 配置 Email Routing，并给 Worker 绑定变量名 <code>SEND_EMAIL</code> 的 send_email 绑定；发件人必须是已验证的域名邮箱。</p></div>'
+    + '</div>'
+    + '<div class="nv-mcp"' + (type === 'mcp' ? '' : ' hidden') + '>'
+    +   '<div class="nv-row"><span>地址</span><input class="nv-mcp-url" type="text" placeholder="https://example.com/webhook" autocomplete="off" value="' + nvEsc(b.url) + '"></div>'
+    +   '<div class="nv-row"><span>Token</span><input class="nv-mcp-token" type="text" placeholder="可选，Authorization: Bearer ..." autocomplete="off" value="' + nvEsc(b.mcpToken) + '"></div>'
+    + '</div>'
     + '<div class="nv-row"><span>汇报账号</span><select class="nv-bscope"><option value="all"' + (b.scope !== 'pick' ? ' selected' : '') + '>全部账号</option><option value="pick"' + (b.scope === 'pick' ? ' selected' : '') + '>只汇报选中的</option></select></div>'
     + '<div class="nv-accts"' + (b.scope === 'pick' ? '' : ' hidden') + '>' + acctHtml + '</div>'
     + '</section>';
@@ -5158,11 +5464,23 @@ function nvRenderBots(){
   box.querySelectorAll('.nv-bot').forEach(function(card){
     var typeSel = card.querySelector('.nv-btype');
     var scopeSel = card.querySelector('.nv-bscope');
+    var emSel = card.querySelector('.nv-em-provider');
+    function syncEm(){
+      var p = emSel ? emSel.value : 'resend';
+      card.querySelector('.nv-em-resend').hidden = p !== 'resend';
+      card.querySelector('.nv-em-smtp').hidden = p !== 'smtp';
+      card.querySelector('.nv-em-cf').hidden = p !== 'cf';
+    }
+    if(emSel) emSel.onchange = syncEm;
     typeSel.onchange = function(){
-      card.querySelector('.nv-tg').hidden = typeSel.value !== 'telegram';
-      card.querySelector('.nv-qq').hidden = typeSel.value !== 'qq';
-      card.querySelector('.nv-bark').hidden = typeSel.value !== 'bark';
-      card.querySelector('.nv-yb').hidden = typeSel.value !== 'yuanbao';
+      var v = typeSel.value;
+      card.querySelector('.nv-tg').hidden = v !== 'telegram';
+      card.querySelector('.nv-qq').hidden = v !== 'qq';
+      card.querySelector('.nv-bark').hidden = v !== 'bark';
+      card.querySelector('.nv-yb').hidden = v !== 'yuanbao';
+      card.querySelector('.nv-em').hidden = v !== 'email';
+      card.querySelector('.nv-mcp').hidden = v !== 'mcp';
+      if(v === 'email') syncEm();
     };
     scopeSel.onchange = function(){
       card.querySelector('.nv-accts').hidden = scopeSel.value !== 'pick';
@@ -5199,6 +5517,19 @@ function nvCollectBots(){
     } else if(type === 'yuanbao'){
       bot.appKey = card.querySelector('.nv-yb-app').value.trim();
       bot.appSecret = card.querySelector('.nv-yb-sec').value.trim();
+    } else if(type === 'email'){
+      bot.provider = card.querySelector('.nv-em-provider').value;
+      bot.to = card.querySelector('.nv-em-to').value.trim();
+      bot.from = card.querySelector('.nv-em-from').value.trim();
+      bot.apiKey = card.querySelector('.nv-em-key').value.trim();
+      bot.host = card.querySelector('.nv-em-host').value.trim();
+      bot.port = card.querySelector('.nv-em-port').value.trim();
+      bot.user = card.querySelector('.nv-em-user').value.trim();
+      bot.pass = card.querySelector('.nv-em-pass').value.trim();
+      bot.tls = card.querySelector('.nv-em-tls').value;
+    } else if(type === 'mcp'){
+      bot.url = card.querySelector('.nv-mcp-url').value.trim();
+      bot.mcpToken = card.querySelector('.nv-mcp-token').value.trim();
     } else {
       bot.token = card.querySelector('.nv-tg-token').value.trim();
       bot.chatId = card.querySelector('.nv-tg-chat').value.trim();
@@ -5282,6 +5613,8 @@ if(saved) login(saved);
           <p class="nv-tip"><b>Telegram</b>：找 <b>@BotFather</b> 发 <code>/newbot</code> 拿 Token；先给 bot 发条消息，再访问 <code>api.telegram.org/bot&lt;token&gt;/getUpdates</code> 取 chat id。</p>
           <p class="nv-tip"><b>Bark（iOS）</b>：App Store 装 Bark，打开 App 首页复制推送地址里的那串 key；自建服务就把「服务器」改成你的地址（默认 <code>https://api.day.app</code>）。</p>
           <p class="nv-tip"><b>元宝机器人</b>：在元宝 App「我的 Bot」里创建/关联 OpenClaw，复制 AppID 和 AppSecret 填进来；消息会直接推到该 Bot 的创建者（所有者）私聊。</p>
+          <p class="nv-tip"><b>Email</b>：支持 Resend API（填 API Key）、Cloudflare 邮件绑定（变量名 <code>SEND_EMAIL</code>）和 SMTP（465 TLS / 587 STARTTLS，Cloudflare 禁止 25 端口）。</p>
+          <p class="nv-tip"><b>MCP / Webhook</b>：把汇总以 JSON <code>{ event, title, text, at }</code> POST 到指定地址，可选 Bearer Token；另外 Worker 也提供 <code>/mcp</code> MCP Server 端点（需带管理员 Token）。</p>
           <p class="nv-tip"><b>QQ 机器人怎么拿 OpenID</b>：本机终端跑下面这条，然后给机器人发条私聊消息，它会直接打印 OpenID。</p>
           <div class="nv-os" id="qqHelperOs">
             <button type="button" data-os="win" class="on">Windows</button>
@@ -5419,6 +5752,9 @@ export default {
         return json(await runAll(env, url.origin, false));
       }
 
+      // MCP Server（Streamable HTTP，JSON-RPC 2.0）
+      if (path === '/mcp') return await handleMcp(request, env, url.origin);
+
       // Trae 的授权链接里回调地址写死为 <origin>/oauth/callback，必须留在根路径
       if (path === '/oauth/callback' && method === 'GET') return await Trae.fetch(request, traeEnv(env), ctx);
       if (path === '/oauth/probe') {
@@ -5467,7 +5803,7 @@ export default {
           const rawId = String(b?.id || '').trim();
           const id = rawId || 'bot-' + Date.now().toString(36) + '-' + i;
           const old = prevById.get(id) || {};
-          const type = b?.type === 'qq' ? 'qq' : b?.type === 'bark' ? 'bark' : b?.type === 'yuanbao' ? 'yuanbao' : 'telegram';
+          const type = ['qq', 'bark', 'yuanbao', 'email', 'mcp'].includes(b?.type) ? b.type : 'telegram';
           const base = {
             id,
             name: String(b?.name ?? '').trim().slice(0, 40) || (i + 1) + '号bot',
@@ -5476,6 +5812,27 @@ export default {
             scope: b?.scope === 'pick' ? 'pick' : 'all',
             accountIds: Array.isArray(b?.accountIds) ? b.accountIds.map(String).filter(Boolean) : [],
           };
+          if (type === 'email') {
+            return {
+              ...base,
+              provider: b?.provider === 'cf' ? 'cf' : b?.provider === 'smtp' ? 'smtp' : 'resend',
+              to: String(b?.to ?? '').trim(),
+              from: String(b?.from ?? '').trim(),
+              apiKey: pick(b, 'apiKey', old),
+              host: String(b?.host ?? '').trim(),
+              port: String(b?.port ?? '').trim(),
+              user: String(b?.user ?? '').trim(),
+              pass: pick(b, 'pass', old),
+              tls: String(b?.tls ?? '').trim() || 'auto',
+            };
+          }
+          if (type === 'mcp') {
+            return {
+              ...base,
+              url: String(b?.url ?? '').trim(),
+              mcpToken: pick(b, 'mcpToken', old),
+            };
+          }
           if (type === 'yuanbao') {
             return {
               ...base,
@@ -5532,6 +5889,8 @@ export default {
             if (bot.type === 'qq') await sendQQ(bot, text);
             else if (bot.type === 'bark') await sendBark(bot, text);
             else if (bot.type === 'yuanbao') await yuanbaoPush(bot, text);
+            else if (bot.type === 'email') await sendEmail(env, bot, text);
+            else if (bot.type === 'mcp') await sendMcp(bot, text);
             else await sendTelegram(bot, text);
             return null;
           } catch (e) {
