@@ -20,15 +20,20 @@
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/vexify-org/workbuddy-trae-checkin)
 
+> **提示**：Cloudflare 只允许从「你自己的仓库」部署。如果直接部署提示「无法获取存储库内容 / Unable to fetch repository contents」，请先点 [Fork](https://github.com/vexify-org/workbuddy-trae-checkin/fork) 把仓库 Fork 到你自己的 GitHub 账号，再把一键部署按钮里的仓库地址换成你的 Fork 地址；同时确认 Cloudflare 已授权访问你的 GitHub 账号（Cloudflare Dashboard → Workers & Pages → Create → Connect to Git 走一次授权）。
+>
+> Fork 部署时还要把 `wrangler.toml` 里的 KV `id` 换成你自己 Cloudflare 账号下 KV 命名空间的 ID（或在面板里删掉该绑定后手动绑定变量名 `KV`）。
+
 点上面的按钮，按提示授权 GitHub 并填好 `MASTER_KEY`、`ADMIN_TOKEN` 即可自动创建 Worker 和部署。
 
 ### 方式一：Cloudflare 自动克隆部署（推荐）
 
 仓库根目录已带 `wrangler.toml`（`name = 'checkin'`），推送到 `main` 后 Cloudflare 会自动克隆并部署。
 
-1. [Cloudflare Dashboard](https://dash.cloudflare.com/) → **Workers & Pages** → **Create** → **Import a repository**（连接到 GitHub 仓库）
-2. Worker 名称设为 `checkin`（与 `wrangler.toml` 一致）
-3. 在 Worker 的 **Settings → Variables and Secrets** 里配置：
+1. 先 [Fork 仓库](https://github.com/vexify-org/workbuddy-trae-checkin/fork) 到你自己的 GitHub 账号
+2. [Cloudflare Dashboard](https://dash.cloudflare.com/) → **Workers & Pages** → **Create** → **Import a repository**（连接到你的 GitHub 仓库，并授权 Cloudflare GitHub App 访问该账号/组织）
+3. Worker 名称设为 `checkin`（与 `wrangler.toml` 一致）
+4. 在 Worker 的 **Settings → Variables and Secrets** 里配置：
 
 | 名称 | 必填 | 说明 |
 | --- | --- | --- |
