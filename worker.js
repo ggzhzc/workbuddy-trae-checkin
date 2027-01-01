@@ -4377,13 +4377,16 @@ function formatReport(result, allowed = null) {
       balTxt = key === 'qoder' ? ` · 累计 ${val}` : ` · 总积分 ${val}`;
     }
     lines.push(`${name}  ${mark} ${done}/${t.total}${suffix}${balTxt}`);
-    for (const r of rs.slice(0, 6)) {
-      if (r.state === 'checked' && r.msg) lines.push('   · ' + r.label + ' ' + String(r.msg).slice(0, 60));
-      else if (r.state !== 'checked' && r.state !== 'skipped' && r.msg) {
-        lines.push('   · ' + r.label + ' ' + String(r.msg).slice(0, 60));
-      }
+    for (const r of rs.slice(0, 20)) {
+      const stateTxt = r.msg ? String(r.msg).slice(0, 60)
+        : r.state === 'checked' ? '已签到'
+        : r.state === 'skipped' ? '今日已完成'
+        : r.state === 'error' ? '失败' : '';
+      const v = valOf(r);
+      const pointTxt = v == null ? '' : (key === 'qoder' ? ` · 累计 ${Math.round(v * 100) / 100}` : ` · 积分 ${Math.round(v * 100) / 100}`);
+      lines.push('   · ' + r.label + (stateTxt ? ' ' + stateTxt : '') + pointTxt);
     }
-    if (rs.length > 6) lines.push('   · …还有 ' + (rs.length - 6) + ' 个');
+    if (rs.length > 20) lines.push('   · …还有 ' + (rs.length - 20) + ' 个');
   }
   // 指定账号范围但一条都没匹配到：这个机器人不发消息
   if (allowed && !matched && !anyBad) return '';
