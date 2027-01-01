@@ -3670,6 +3670,15 @@ async function notifyChannels(env) {
       }
       return;
     }
+    if (b.type === 'bark') {
+      if (str(b.key)) {
+        out.push({
+          id: str(b.id) || 'bot-' + (i + 1), name, type: 'bark', scope, accountIds,
+          server: str(b.server) || 'https://api.day.app', key: str(b.key),
+        });
+      }
+      return;
+    }
     if (str(b.token) && str(b.chatId)) {
       out.push({
         id: str(b.id) || 'bot-' + (i + 1), name, type: 'telegram', scope, accountIds,
@@ -3686,12 +3695,13 @@ async function notifyConfigForUi(env) {
   const bots = (cfg.bots || []).map((b, i) => ({
     id: String(b.id || 'bot-' + (i + 1)),
     name: String(b.name || (i + 1) + '号bot'),
-    type: b.type === 'qq' ? 'qq' : 'telegram',
+    type: b.type === 'qq' ? 'qq' : b.type === 'bark' ? 'bark' : 'telegram',
     enabled: b.enabled !== false,
     scope: b.scope === 'pick' ? 'pick' : 'all',
     accountIds: Array.isArray(b.accountIds) ? b.accountIds.map(String) : [],
     token: b.token || '', chatId: b.chatId || '',
     appId: b.appId || '', secret: b.secret || '', openid: b.openid || '', sandbox: !!b.sandbox,
+    server: b.server || '', key: b.key || '',
   }));
   return {
     bots,
@@ -3757,6 +3767,22 @@ async function sendQQ(cfg, text) {
   });
   if (r.status >= 400) {
     throw new Error('QQ 发送失败 HTTP ' + r.status + '：' + (r.json.message || r.text.slice(0, 140)));
+  }
+}
+
+/* ---- Bark（iOS 推送） ---- */
+async function sendBark(cfg, text) {
+  const lines = String(text || '').split('\n');
+  const title = (lines.shift() || '签到完成').replace(/^[^\s]+\s*/, '').slice(0, 60) || '签到完成';
+  const body = lines.join('\n').trim() || title;
+  const base = String(cfg.server || 'https://api.day.app').replace(/\/+$/, '');
+  const r = await notifyFetch(base + '/push', {
+    headers: { 'content-type': 'application/json' },
+    body: { device_key: cfg.key, title, body, group: '签到' },
+  });
+  const code = Number(r.json.code || 0);
+  if (r.status >= 400 || (code && code !== 200)) {
+    throw new Error('Bark 发送失败 HTTP ' + r.status + '：' + (r.json.message || r.text.slice(0, 120)));
   }
 }
 
@@ -3835,6 +3861,7 @@ async function notifyRun(env, result) {
       const text = formatReport(result, allowed);
       if (!text) return null;
       if (bot.type === 'qq') await sendQQ(bot, text);
+      else if (bot.type === 'bark') await sendBark(bot, text);
       else await sendTelegram(bot, text);
       return null;
     } catch (e) {
@@ -4849,6 +4876,7 @@ function nvNewBot(){
     id: 'bot-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6),
     name: '', type: 'telegram', enabled: true, scope: 'all', accountIds: [],
     token: '', chatId: '', appId: '', secret: '', openid: '', sandbox: false,
+    server: '', key: '',
   };
 }
 
@@ -4859,7 +4887,7 @@ function nvEsc(s){
 }
 
 function nvBotHtml(b, idx){
-  var tg = b.type !== 'qq';
+  var type = b.type === 'qq' ? 'qq' : b.type === 'bark' ? 'bark' : 'telegram';
   var acctHtml = nvAccounts.length
     ? nvAccounts.map(function(a){
         var on = (b.accountIds || []).indexOf(a.key) >= 0;
@@ -4869,18 +4897,22 @@ function nvBotHtml(b, idx){
   return '<section class="nv-bot" data-id="' + nvEsc(b.id) + '" data-idx="' + idx + '">'
     + '<div class="nv-bot-head">'
     +   '<input class="nv-bname" type="text" maxlength="40" placeholder="' + (idx + 1) + '号bot" value="' + nvEsc(b.name) + '">'
-    +   '<select class="nv-btype"><option value="telegram"' + (tg ? ' selected' : '') + '>Telegram</option><option value="qq"' + (!tg ? ' selected' : '') + '>QQ 机器人</option></select>'
+    +   '<select class="nv-btype"><option value="telegram"' + (type === 'telegram' ? ' selected' : '') + '>Telegram</option><option value="qq"' + (type === 'qq' ? ' selected' : '') + '>QQ 机器人</option><option value="bark"' + (type === 'bark' ? ' selected' : '') + '>Bark (iOS)</option></select>'
     +   '<label class="nv-bon"><input type="checkbox"' + (b.enabled !== false ? ' checked' : '') + '>启用</label>'
     +   '<button type="button" class="nv-bdel">删除</button>'
     + '</div>'
-    + '<div class="nv-tg"' + (tg ? '' : ' hidden') + '>'
+    + '<div class="nv-tg"' + (type === 'telegram' ? '' : ' hidden') + '>'
     +   '<div class="nv-row"><span>Bot Token</span><input class="nv-tg-token" type="text" placeholder="123456:ABC-DEF..." autocomplete="off" value="' + nvEsc(b.token) + '"></div>'
     +   '<div class="nv-row"><span>Chat ID</span><input class="nv-tg-chat" type="text" placeholder="123456789" autocomplete="off" value="' + nvEsc(b.chatId) + '"></div>'
     + '</div>'
-    + '<div class="nv-qq"' + (tg ? ' hidden' : '') + '>'
+    + '<div class="nv-qq"' + (type === 'qq' ? '' : ' hidden') + '>'
     +   '<div class="nv-row"><span>AppID</span><input class="nv-qq-app" type="text" placeholder="q.qq.com 创建机器人后获得" autocomplete="off" value="' + nvEsc(b.appId) + '"></div>'
     +   '<div class="nv-row"><span>AppSecret</span><input class="nv-qq-sec" type="text" placeholder="同一页面的 AppSecret" autocomplete="off" value="' + nvEsc(b.secret) + '"></div>'
     +   '<div class="nv-row"><span>OpenID</span><input class="nv-qq-open" type="text" placeholder="user_openid，不是 QQ 号" autocomplete="off" value="' + nvEsc(b.openid) + '"></div>'
+    + '</div>'
+    + '<div class="nv-bark"' + (type === 'bark' ? '' : ' hidden') + '>'
+    +   '<div class="nv-row"><span>服务器</span><input class="nv-bark-server" type="text" placeholder="https://api.day.app" autocomplete="off" value="' + nvEsc(b.server) + '"></div>'
+    +   '<div class="nv-row"><span>Device Key</span><input class="nv-bark-key" type="text" placeholder="Bark App 首页复制的那串 key" autocomplete="off" value="' + nvEsc(b.key) + '"></div>'
     + '</div>'
     + '<div class="nv-row"><span>汇报账号</span><select class="nv-bscope"><option value="all"' + (b.scope !== 'pick' ? ' selected' : '') + '>全部账号</option><option value="pick"' + (b.scope === 'pick' ? ' selected' : '') + '>只汇报选中的</option></select></div>'
     + '<div class="nv-accts"' + (b.scope === 'pick' ? '' : ' hidden') + '>' + acctHtml + '</div>'
@@ -4896,9 +4928,9 @@ function nvRenderBots(){
     var typeSel = card.querySelector('.nv-btype');
     var scopeSel = card.querySelector('.nv-bscope');
     typeSel.onchange = function(){
-      var tg = typeSel.value !== 'qq';
-      card.querySelector('.nv-tg').hidden = !tg;
-      card.querySelector('.nv-qq').hidden = tg;
+      card.querySelector('.nv-tg').hidden = typeSel.value !== 'telegram';
+      card.querySelector('.nv-qq').hidden = typeSel.value !== 'qq';
+      card.querySelector('.nv-bark').hidden = typeSel.value !== 'bark';
     };
     scopeSel.onchange = function(){
       card.querySelector('.nv-accts').hidden = scopeSel.value !== 'pick';
@@ -4929,6 +4961,9 @@ function nvCollectBots(){
       bot.appId = card.querySelector('.nv-qq-app').value.trim();
       bot.secret = card.querySelector('.nv-qq-sec').value.trim();
       bot.openid = card.querySelector('.nv-qq-open').value.trim();
+    } else if(type === 'bark'){
+      bot.server = card.querySelector('.nv-bark-server').value.trim();
+      bot.key = card.querySelector('.nv-bark-key').value.trim();
     } else {
       bot.token = card.querySelector('.nv-tg-token').value.trim();
       bot.chatId = card.querySelector('.nv-tg-chat').value.trim();
@@ -5010,6 +5045,7 @@ if(saved) login(saved);
 
         <section class="nv-sec">
           <p class="nv-tip"><b>Telegram</b>：找 <b>@BotFather</b> 发 <code>/newbot</code> 拿 Token；先给 bot 发条消息，再访问 <code>api.telegram.org/bot&lt;token&gt;/getUpdates</code> 取 chat id。</p>
+          <p class="nv-tip"><b>Bark（iOS）</b>：App Store 装 Bark，打开 App 首页复制推送地址里的那串 key；自建服务就把「服务器」改成你的地址（默认 <code>https://api.day.app</code>）。</p>
           <p class="nv-tip"><b>QQ 机器人怎么拿 OpenID</b>：本机终端跑下面这条，然后给机器人发条私聊消息，它会直接打印 OpenID。</p>
           <div class="nv-os" id="qqHelperOs">
             <button type="button" data-os="win" class="on">Windows</button>
@@ -5195,7 +5231,7 @@ export default {
           const rawId = String(b?.id || '').trim();
           const id = rawId || 'bot-' + Date.now().toString(36) + '-' + i;
           const old = prevById.get(id) || {};
-          const type = b?.type === 'qq' ? 'qq' : 'telegram';
+          const type = b?.type === 'qq' ? 'qq' : b?.type === 'bark' ? 'bark' : 'telegram';
           const base = {
             id,
             name: String(b?.name ?? '').trim().slice(0, 40) || (i + 1) + '号bot',
@@ -5204,6 +5240,13 @@ export default {
             scope: b?.scope === 'pick' ? 'pick' : 'all',
             accountIds: Array.isArray(b?.accountIds) ? b.accountIds.map(String).filter(Boolean) : [],
           };
+          if (type === 'bark') {
+            return {
+              ...base,
+              server: String(b?.server ?? '').trim() || 'https://api.day.app',
+              key: pick(b, 'key', old),
+            };
+          }
           if (type === 'qq') {
             return {
               ...base,
@@ -5244,6 +5287,7 @@ export default {
         const jobs = bots.map(async (bot) => {
           try {
             if (bot.type === 'qq') await sendQQ(bot, text);
+            else if (bot.type === 'bark') await sendBark(bot, text);
             else await sendTelegram(bot, text);
             return null;
           } catch (e) {
