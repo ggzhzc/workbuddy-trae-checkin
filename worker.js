@@ -963,9 +963,10 @@ async function handleRun(request, env, force) {
     const a = await getAccount(env, meta.id);
     if (!a) continue;
     try {
-      results.push(await signinOne(env, a, { force }));
+      const r = await signinOne(env, a, { force });
+      results.push({ ...r, credits: r.credits ?? a.credits ?? null });
     } catch (e) {
-      results.push({ id: a.id, label: a.label, state: 'error', msg: e.message });
+      results.push({ id: a.id, label: a.label, state: 'error', msg: e.message, credits: a.credits ?? null });
     }
   }
   return json({
@@ -2227,9 +2228,10 @@ async function handleRun(request, env, force) {
     const a = await getAccount(env, meta.id);
     if (!a) continue;
     try {
-      results.push(await signinOne(env, a, { force }));
+      const r = await signinOne(env, a, { force });
+      results.push({ ...r, total: r.total ?? a.total ?? null });
     } catch (e) {
-      results.push({ id: a.id, label: a.label, state: 'error', msg: e.message });
+      results.push({ id: a.id, label: a.label, state: 'error', msg: e.message, total: a.total ?? null });
     }
   }
   const summary = {
@@ -2993,9 +2995,10 @@ async function handleRun(request, env, force) {
     const a = await getAccount(env, meta.id);
     if (!a) continue;
     try {
-      results.push(await signinOne(env, a, { force }));
+      const r = await signinOne(env, a, { force });
+      results.push({ ...r, totalCredit: Number(a.totalCredit || 0) });
     } catch (e) {
-      results.push({ id: a.id, label: a.label, state: 'error', msg: e.message });
+      results.push({ id: a.id, label: a.label, state: 'error', msg: e.message, totalCredit: Number(a.totalCredit || 0) });
     }
   }
   return json({
@@ -3807,6 +3810,9 @@ function formatReport(result, allowed = null) {
 
   let anyBad = false;
   let matched = 0;
+  let grand = 0;
+  let grandKnown = false;
+  let grandHasQoder = false;
   for (const key of ['trae', 'wb', 'qoder']) {
     const d = result[key];
     const name = PLATFORM_LABEL[key];
@@ -3835,7 +3841,27 @@ function formatReport(result, allowed = null) {
     if (t.bad) extra.push(`失败 ${t.bad}`);
     // 只有「全部是新签」时才不写后缀，其余情况都说明清楚
     const suffix = extra.length > 1 || t.skip || t.bad ? ' · ' + extra.join(' · ') : '';
-    lines.push(`${name}  ${mark} ${done}/${t.total}${suffix}`);
+    // 积分：Trae 用余额 credits，WorkBuddy 用本期 total，Qoder 用累计领取 totalCredit
+    const valOf = (r) => {
+      const raw = key === 'trae' ? r.credits : key === 'wb' ? r.total : r.totalCredit;
+      if (raw == null || raw === '') return null;
+      const n = Number(raw);
+      return Number.isFinite(n) ? n : null;
+    };
+    let sum = 0, sumKnown = false;
+    for (const r of rs) {
+      const v = valOf(r);
+      if (v != null) { sum += v; sumKnown = true; }
+    }
+    let balTxt = '';
+    if (sumKnown) {
+      grand += sum;
+      grandKnown = true;
+      if (key === 'qoder') grandHasQoder = true;
+      const val = Math.round(sum * 100) / 100;
+      balTxt = key === 'qoder' ? ` · 累计 ${val}` : ` · 总积分 ${val}`;
+    }
+    lines.push(`${name}  ${mark} ${done}/${t.total}${suffix}${balTxt}`);
     for (const r of rs.slice(0, 6)) {
       if (r.state === 'checked' && r.msg) lines.push('   · ' + r.label + ' ' + String(r.msg).slice(0, 60));
       else if (r.state !== 'checked' && r.state !== 'skipped' && r.msg) {
@@ -3846,6 +3872,9 @@ function formatReport(result, allowed = null) {
   }
   // 指定账号范围但一条都没匹配到：这个机器人不发消息
   if (allowed && !matched && !anyBad) return '';
+  if (grandKnown) {
+    lines.push('', `💰 积分合计：${Math.round(grand * 100) / 100}${grandHasQoder ? '（含 Qoder 累计）' : ''}`);
+  }
   if (anyBad) lines.push('', '需要处理的部分可以打开控制台看一眼。');
   return lines.join('\n');
 }
@@ -5279,9 +5308,9 @@ export default {
         }
         const demo = {
           at: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
-          trae: { results: [{ id: 'demo', label: '示例账号', state: 'checked', msg: '+50 积分' }] },
-          wb: { results: [{ id: 'demo', label: '示例主号', state: 'skipped', msg: '今日已完成' }] },
-          qoder: { results: [{ id: 'demo', label: '示例号', state: 'checked', msg: '领取成功 +100 credits' }] },
+          trae: { results: [{ id: 'demo', label: '示例账号', state: 'checked', msg: '+50 积分', credits: 500 }] },
+          wb: { results: [{ id: 'demo', label: '示例主号', state: 'skipped', msg: '今日已完成', total: 1200 }] },
+          qoder: { results: [{ id: 'demo', label: '示例号', state: 'checked', msg: '领取成功 +100 credits', totalCredit: 300 }] },
         };
         const text = formatReport(demo, null);
         const jobs = bots.map(async (bot) => {

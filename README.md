@@ -227,12 +227,16 @@ curl -O https://你的域名/qq/openid-helper.mjs && node openid-helper.mjs <App
 
 ```
 📋 签到完成 · 10-24 13:55
-Trae  ✅ 1/1
+Trae  ✅ 1/1 · 总积分 550
    · 我的号 领取成功 +50 积分
-WorkBuddy  ✅ 0/1 · 已签 1
-Qoder  ⚠️ 1/2 · 失败 1
+WorkBuddy  ✅ 0/1 · 已签 1 · 总积分 1200
+Qoder  ⚠️ 1/2 · 失败 1 · 累计 300
    · 备用号 没有可领取的活动
+
+💰 积分合计：2050（含 Qoder 累计）
 ```
+
+每个机器人只汇报所选账号时，积分合计也只算这些账号。
 
 通道全部失败不影响签到结果，错误只会记在接口返回的 `notifyError` 里。
 
