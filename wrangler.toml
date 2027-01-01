@@ -3,6 +3,9 @@ name = 'checkin'
 main = 'worker.js'
 compatibility_date = '2026-12-31'
 
+[triggers]
+crons = ['10 0 * * *']
+
 [[kv_namespaces]]
 binding = 'KV'
 id = 'ad732561c8cd4fec963bd2bb5feb391a'

@@ -26,6 +26,32 @@
 
 点上面的按钮，按提示授权 GitHub 并填好 `MASTER_KEY`、`ADMIN_TOKEN` 即可自动创建 Worker 和部署。
 
+### Fork 后先跑一次 Fork Sync（必须）
+
+仓库自带 `.github/workflows/fork-sync.yml`，**只对 Fork 仓库生效**（上游自己会跳过）。它会：
+
+- 每天定时把 Fork 同步到上游最新代码
+- 把 `README.md` 里的一键部署链接自动改成你自己的 Fork 地址
+- 保留你 `wrangler.toml` 里改过的 KV 命名空间 ID
+
+Fork 之后按这个顺序做一次：
+
+1. 打开你 Fork 仓库的 **Actions** 标签，点绿色按钮启用 workflows（`I understand my workflows, go ahead and enable them`）
+2. 左侧选 **Fork Sync** → **Run workflow** → 再点 **Run workflow** 手动跑一次
+3. 等它跑完，刷新你 Fork 的 README：一键部署按钮已经指向你的仓库，直接点它部署即可
+
+> 如果不想跑 CI，也可以手动把一键部署按钮 URL 里的 `vexify-org/workbuddy-trae-checkin` 换成你的 Fork 地址。
+
+### 部署后配置教程（照着做）
+
+1. **建 KV**：Cloudflare Dashboard → **Storage & Databases → KV** → 新建命名空间（名字随意，比如 `checkin`）→ 复制它的 **ID**，填进 `wrangler.toml` 的 `id = '...'`（不填会部署失败；也可以在 Worker 面板手动绑定变量名 `KV` 并删掉 `[[kv_namespaces]]` 这段）
+2. **设 Secret**：Worker → **Settings → Variables and Secrets** 添加 `MASTER_KEY`（32 字节随机值的 base64，生成命令见下）和 `ADMIN_TOKEN`（页面登录密码）
+3. **检查 Cron**：`wrangler.toml` 已带 `[triggers] crons = ['10 0 * * *']`（北京 08:10 自动签到）；用面板部署的话到 **Settings → Triggers → Cron Triggers** 手动加 `10 0 * * *`
+4. **登录控制台**：打开 `https://<Worker名>.<你的子域>.workers.dev`，输入 `ADMIN_TOKEN` 登录
+5. **添加账号**：按下方「二、添加账号」把 Trae / WorkBuddy / Qoder 登录进去
+6. **配通知（可选）**：点顶栏「通知」，添加 Telegram / QQ / Bark / 元宝机器人 / Email / MCP Webhook，每个机器人可单独选要汇报的账号，点「发测试」验证
+7. **手动试跑**：点「全部签到」确认能跑通，之后等 Cron 自动跑即可
+
 ### 方式一：Cloudflare 自动克隆部署（推荐）
 
 仓库根目录已带 `wrangler.toml`（`name = 'checkin'`），推送到 `main` 后 Cloudflare 会自动克隆并部署。
@@ -233,6 +259,20 @@ App Store 装 [Bark](https://apps.apple.com/app/bark-customed-notifications/id14
 填一个 HTTP(S) 地址（可选 Bearer Token），每次签到汇总会 POST JSON `{ event: "checkin", title, text, at }` 到该地址。
 
 Worker 同时提供 MCP Server 端点 `POST /mcp`（Streamable HTTP JSON-RPC），需带管理员 Token（`Authorization: Bearer <ADMIN_TOKEN>`），提供 `list_accounts`、`run_checkin`、`list_notify_bots` 三个工具。
+
+MCP 客户端配置示例（Claude / Cursor 等）：
+
+```json
+{
+  "mcpServers": {
+    "checkin": {
+      "type": "http",
+      "url": "https://你的域名/mcp",
+      "headers": { "Authorization": "Bearer 你的ADMIN_TOKEN" }
+    }
+  }
+}
+```
 
 ### 元宝机器人
 

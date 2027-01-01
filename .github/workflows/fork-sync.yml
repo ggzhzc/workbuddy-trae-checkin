@@ -1,0 +1,73 @@
+name: Fork Sync
+
+# 只给 Fork 仓库用：定期同步上游，并把 README 里的一键部署链接改成当前 Fork。
+# 上游仓库自身（非 Fork）会自动跳过。
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    if: github.event.repository.fork == true
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Sync upstream and update deploy link
+        env:
+          UPSTREAM: vexify-org/workbuddy-trae-checkin
+          REPO: ${{ github.repository }}
+        run: |
+          set -e
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          python3 - <<'PY'
+          import re
+          s = open('wrangler.toml', encoding='utf-8').read()
+          m = re.search(r"id\s*=\s*'([^']+)'", s) or re.search(r'id\s*=\s*"([^"]+)"', s)
+          open('/tmp/old_kv_id', 'w').write(m.group(1) if m else '')
+          PY
+          OLD_KV_ID="$(cat /tmp/old_kv_id)"
+
+          git remote add upstream "https://github.com/${UPSTREAM}.git" 2>/dev/null || true
+          git fetch upstream main
+          git reset --hard upstream/main
+
+          # README 里的仓库地址改成当前 Fork，让一键部署按钮指向自己的仓库
+          python3 - <<'PY'
+          import os
+          repo = os.environ['REPO']
+          path = 'README.md'
+          s = open(path, encoding='utf-8').read()
+          s = s.replace('https://github.com/vexify-org/workbuddy-trae-checkin', f'https://github.com/{repo}')
+          open(path, 'w', encoding='utf-8').write(s)
+          PY
+
+          # 保留 Fork 自己的 KV 命名空间 ID（没改过就沿用上游的）
+          if [ -n "$OLD_KV_ID" ] && [ "$OLD_KV_ID" != "ad732561c8cd4fec963bd2bb5feb391a" ]; then
+            python3 - "$OLD_KV_ID" <<'PY'
+          import re, sys
+          kv = sys.argv[1]
+          path = 'wrangler.toml'
+          s = open(path, encoding='utf-8').read()
+          s = re.sub(r"(id\s*=\s*')[^']+(')", lambda m: m.group(1) + kv + m.group(2), s, count=1)
+          open(path, 'w', encoding='utf-8').write(s)
+          PY
+          fi
+
+          git add -A
+          if git diff --cached --quiet; then
+            echo "已是最新，无需提交"
+          else
+            git commit -m "chore: 同步上游并更新一键部署链接"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
