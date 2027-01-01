@@ -16,6 +16,12 @@
 
 ## 一、部署
 
+### 一键部署
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/vexify-org/workbuddy-trae-checkin)
+
+点上面的按钮，按提示授权 GitHub 并填好 `MASTER_KEY`、`ADMIN_TOKEN` 即可自动创建 Worker 和部署。
+
 ### 方式一：Cloudflare 自动克隆部署（推荐）
 
 仓库根目录已带 `wrangler.toml`（`name = 'checkin'`），推送到 `main` 后 Cloudflare 会自动克隆并部署。
