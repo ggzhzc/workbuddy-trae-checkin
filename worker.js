@@ -1835,11 +1835,11 @@ async function putAccount(env, acct) {
 /* 与 WorkBuddy 服务端交互                                              */
 /* ------------------------------------------------------------------ */
 
-async function wbFetch(region, path, { method = 'POST', headers = {}, body = '{}', timeout = 20000 } = {}) {
+async function wbFetch(region, path, { method = 'POST', headers = {}, body = '{}', timeout = 20000, base } = {}) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeout);
   try {
-    const res = await fetch(region.api + path, {
+    const res = await fetch((base || region.api) + path, {
       method,
       headers: {
         'Content-Type': 'application/json',
@@ -1990,6 +1990,52 @@ async function checkinStatus(region, at) {
   return { ok: true, data: json.data };
 }
 
+/** 查钱包里还能花多少积分：/v2/billing/meter/get-user-resource 未过期资源包剩余求和 */
+async function wbCreditsOf(region, at) {
+  const pad = (n) => String(n).padStart(2, '0');
+  const stamp = (d) => `${String(d.getFullYear()).padStart(4, '0')} ${pad(d.getMonth() + 1)} ${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  const now = new Date();
+  const body = JSON.stringify({
+    PageNumber: 1,
+    PageSize: 100,
+    ProductCode: 'p_tcaca',
+    Status: [0, 3],
+    PackageEndTimeRangeBegin: stamp(now),
+    PackageEndTimeRangeEnd: stamp(new Date(now.getTime() + 101 * 365 * 24 * 3600 * 1000)),
+  });
+  const bases = region.key === 'intl' ? [region.api] : ['https://www.codebuddy.cn', region.api];
+  for (const base of bases) {
+    try {
+      const { json } = await wbFetch(region, '/v2/billing/meter/get-user-resource', {
+        base, headers: authHeader(at), body,
+      });
+      if (!json || Number(json.code ?? 0) !== 0) continue;
+      const data = json.data && typeof json.data === 'object' ? json.data : json;
+      const resp = data.Response && typeof data.Response === 'object' ? data.Response : data;
+      const inner = resp && typeof resp === 'object' && resp.Data && typeof resp.Data === 'object' ? resp.Data : null;
+      if (!inner) continue;
+      const accounts = Array.isArray(inner.Accounts) ? inner.Accounts : [];
+      let total = 0;
+      for (const raw of accounts) {
+        if (!raw || typeof raw !== 'object') continue;
+        const precise = (key) => {
+          const pv = raw[key + 'Precise'];
+          if (typeof pv === 'string' && pv.trim() !== '' && Number.isFinite(Number(pv))) return Number(pv);
+          if (typeof pv === 'number' && Number.isFinite(pv)) return pv;
+          const iv = raw[key];
+          return typeof iv === 'number' && Number.isFinite(iv) ? iv : 0;
+        };
+        const hasCycle = raw.CycleCapacityRemain !== undefined || raw.CycleCapacityRemainPrecise !== undefined;
+        total += Math.max(0, precise(hasCycle ? 'CycleCapacityRemain' : 'CapacityRemain'));
+      }
+      return Math.round(total * 100) / 100;
+    } catch {
+      /* 换下一个计费基址 */
+    }
+  }
+  return null;
+}
+
 async function doCheckin(region, at) {
   const { json, status, text } = await wbFetch(region, '/v2/billing/meter/daily-checkin', {
     headers: authHeader(at),
@@ -2012,9 +2058,22 @@ async function signinOne(env, acct, { force = false } = {}) {
   const today = new Date(now + 8 * 3600 * 1000).toISOString().slice(0, 10); // 按北京时间算日期
   const region = regionOf(acct.region);
 
-  // 今天已成功过、且没要求强制，直接跳过（省一次请求，也避免无谓刷新）
+  // 今天已成功过、且没要求强制，直接跳过签到；但仍顺手刷新一次可用积分
   if (!force && acct.lastOkDate === today && acct.lastState !== 'error') {
-    return { id: acct.id, label: acct.label, state: 'skipped', msg: '今日已完成' };
+    try {
+      const tokens = await refreshTokens(region, acct.refreshToken);
+      acct.refreshToken = tokens.refreshToken;
+      acct.tokenRefreshedAt = now;
+      const bal = await wbCreditsOf(region, tokens.accessToken);
+      if (bal != null) acct.balance = bal;
+      await putAccount(env, acct);
+    } catch {
+      /* 刷新余额失败不影响跳过 */
+    }
+    return {
+      id: acct.id, label: acct.label, state: 'skipped', msg: '今日已完成',
+      streak: acct.streak ?? null, total: acct.total ?? null, balance: acct.balance ?? null,
+    };
   }
 
   let tokens;
@@ -2059,9 +2118,17 @@ async function signinOne(env, acct, { force = false } = {}) {
     /* 状态查询失败不影响主流程 */
   }
 
+  let balance = null;
+  try {
+    balance = await wbCreditsOf(region, tokens.accessToken);
+  } catch {
+    /* 余额查询失败不影响签到 */
+  }
+
   acct.lastRun = now;
   acct.streak = streak;
   acct.total = total;
+  acct.balance = balance ?? acct.balance ?? null;
 
   if (result.state === 'error') {
     acct.lastState = 'error';
@@ -2084,6 +2151,7 @@ async function signinOne(env, acct, { force = false } = {}) {
     msg: acct.lastMsg,
     streak,
     total,
+    balance: acct.balance ?? null,
   };
 }
 
@@ -2186,6 +2254,7 @@ async function handleList(request, env) {
       lastOkDate: a.lastOkDate ?? null,
       streak: a.streak ?? null,
       total: a.total ?? null,
+      balance: a.balance ?? null,
       totalSigned: a.totalSigned ?? 0,
       // 永远不返回令牌，连指纹都不给
     });
@@ -2229,9 +2298,9 @@ async function handleRun(request, env, force) {
     if (!a) continue;
     try {
       const r = await signinOne(env, a, { force });
-      results.push({ ...r, total: r.total ?? a.total ?? null });
+      results.push({ ...r, total: r.total ?? a.total ?? null, balance: r.balance ?? a.balance ?? null });
     } catch (e) {
-      results.push({ id: a.id, label: a.label, state: 'error', msg: e.message, total: a.total ?? null });
+      results.push({ id: a.id, label: a.label, state: 'error', msg: e.message, total: a.total ?? null, balance: a.balance ?? null });
     }
   }
   const summary = {
@@ -4356,9 +4425,9 @@ function formatReport(result, allowed = null) {
     if (t.bad) extra.push(`失败 ${t.bad}`);
     // 只有「全部是新签」时才不写后缀，其余情况都说明清楚
     const suffix = extra.length > 1 || t.skip || t.bad ? ' · ' + extra.join(' · ') : '';
-    // 积分：Trae 用余额 credits，WorkBuddy 用本期 total，Qoder 用累计领取 totalCredit
+    // 积分：Trae 用余额 credits，WorkBuddy 用可用余额 balance（查不到时回退本期 total），Qoder 用累计领取 totalCredit
     const valOf = (r) => {
-      const raw = key === 'trae' ? r.credits : key === 'wb' ? r.total : r.totalCredit;
+      const raw = key === 'trae' ? r.credits : key === 'wb' ? (r.balance ?? r.total) : r.totalCredit;
       if (raw == null || raw === '') return null;
       const n = Number(raw);
       return Number.isFinite(n) ? n : null;
@@ -5021,7 +5090,7 @@ function renderWb(d){
   $('#lastRun-wb').textContent = lastRunOf(d.accounts);
   $('#cntWb').textContent = d.accounts.filter(function(a){ return a.signedToday; }).length + '/' + d.accounts.length;
   if(!d.accounts.length){ box.innerHTML = '<div class="empty">还没有账号，右侧扫码添加</div>'; return; }
-  box.innerHTML = '<table><thead><tr><th>备注</th><th>状态</th><th>连签</th><th>本期</th><th>上次运行</th><th></th></tr></thead><tbody>'
+  box.innerHTML = '<table><thead><tr><th>备注</th><th>状态</th><th>连签</th><th>余额</th><th>上次运行</th><th></th></tr></thead><tbody>'
     + d.accounts.map(function(a){
         var m = msgWb(a);
         var rgn = a.region==='intl' ? '<span class="rgn" title="国际版 workbuddy.ai">国际版</span>' : '';
@@ -5030,7 +5099,7 @@ function renderWb(d){
           + '<td class="st" data-label="状态">' + tagWb(a)
             + (m ? '<div class="hint" style="margin:2px 0 0">' + esc(m) + '</div>' : '') + '</td>'
           + '<td class="num" data-label="连签">' + (a.streak==null ? '—' : a.streak + ' 天') + '</td>'
-          + '<td class="num" data-label="本期">' + fmt(a.total) + '</td>'
+          + '<td class="num" data-label="余额">' + fmt(a.balance != null ? a.balance : a.total) + '</td>'
           + '<td class="time" data-label="上次运行">' + (a.lastRun ? esc(a.lastRun.replace('T',' ').slice(5,16)) : '—') + '</td>'
           + '<td data-label="操作"><button data-del="wb|' + esc(a.id) + '">删除</button></td>'
           + '</tr>';
@@ -5938,7 +6007,7 @@ export default {
         const demo = {
           at: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
           trae: { results: [{ id: 'demo', label: '示例账号', state: 'checked', msg: '+50 积分', credits: 500 }] },
-          wb: { results: [{ id: 'demo', label: '示例主号', state: 'skipped', msg: '今日已完成', total: 1200 }] },
+          wb: { results: [{ id: 'demo', label: '示例主号', state: 'skipped', msg: '今日已完成', total: 5000, balance: 3532.42 }] },
           qoder: { results: [{ id: 'demo', label: '示例号', state: 'checked', msg: '领取成功 +100 credits', totalCredit: 300 }] },
         };
         const text = formatReport(demo, null);
