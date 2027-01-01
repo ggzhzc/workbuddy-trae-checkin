@@ -1951,11 +1951,51 @@ async function fetchNickname(region, at) {
   }
 }
 
+/** 取登录资料（uid / 昵称 / 域）：插件令牌走 /v2/plugin/login/account，失败返回 null */
+async function wbProfileOf(region, at) {
+  try {
+    const { json } = await wbFetch(region, '/v2/plugin/login/account', {
+      method: 'GET',
+      headers: authHeader(at),
+    });
+    if (!json || Number(json.code ?? 0) !== 0) return null;
+    const d = json.data && typeof json.data === 'object' ? json.data : json;
+    const pick = (...keys) => {
+      for (const k of keys) {
+        const v = d?.[k];
+        if (typeof v === 'string' && v.trim() !== '') return v.trim();
+        if (typeof v === 'number' && Number.isFinite(v)) return String(v);
+      }
+      return '';
+    };
+    return {
+      uid: pick('uid', 'Uid', 'userId', 'UserID', 'accountUid'),
+      nickname: pick('nickname', 'NickName', 'ScreenName', 'name'),
+      domain: pick('domain', 'Domain'),
+      enterpriseId: pick('enterpriseId', 'EnterpriseId'),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** 老账号没存 uid 时补一次资料；uid 是余额接口的请求头 */
+async function ensureWbUid(region, acct, at) {
+  if (acct.uid) return;
+  const p = await wbProfileOf(region, at);
+  if (!p) return;
+  if (p.uid) acct.uid = p.uid;
+  if (p.domain) acct.domain = p.domain;
+  if (p.enterpriseId) acct.enterpriseId = p.enterpriseId;
+}
+
 /** 把一条令牌落成账号记录（加密存 KV + 更新索引） */
 async function persistAccount(env, { region, refreshToken, label, accessToken }) {
   const reg = regionOf(region);
   const id = randomId(9);
+  const profile = accessToken ? await wbProfileOf(reg, accessToken) : null;
   let name = String(label ?? '').trim().slice(0, 40);
+  if (!name && profile?.nickname) name = profile.nickname;
   if (!name && accessToken) name = await fetchNickname(reg, accessToken);
   if (!name) name = `账号-${id.slice(0, 4)}`;
 
@@ -1964,6 +2004,9 @@ async function persistAccount(env, { region, refreshToken, label, accessToken })
     label: name,
     region: reg.key,
     refreshToken,
+    ...(profile?.uid ? { uid: profile.uid } : {}),
+    ...(profile?.domain ? { domain: profile.domain } : {}),
+    ...(profile?.enterpriseId ? { enterpriseId: profile.enterpriseId } : {}),
     createdAt: Date.now(),
     lastState: 'new',
     lastMsg: '尚未运行',
@@ -1990,12 +2033,62 @@ async function checkinStatus(region, at) {
   return { ok: true, data: json.data };
 }
 
-/** 查钱包里还能花多少积分：/v2/billing/meter/get-user-resource 未过期资源包剩余求和 */
-async function wbCreditsOf(region, at) {
+/** summary 响应里取剩余积分：data.TotalCredits 与客户端「我的积分 · 可用积分」一致 */
+function wbSummaryBalance(json) {
+  const numOf = (obj, keys) => {
+    if (!obj || typeof obj !== 'object') return null;
+    for (const k of keys) {
+      const v = obj[k];
+      if (typeof v === 'number' && Number.isFinite(v)) return v;
+      if (typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v))) return Number(v);
+    }
+    return null;
+  };
+  const root = json && typeof json === 'object' ? json : {};
+  const data = root.data && typeof root.data === 'object' ? root.data : root;
+  const layers = [data, data.Data, data.Response && data.Response.Data, root];
+  for (const layer of layers) {
+    const v = numOf(layer, ['TotalCredits', 'totalCredits', 'TotalCredit', 'total_credit', 'RemainingCredits', 'remainingCredits']);
+    if (v != null) return Math.round(Math.max(0, v) * 100) / 100;
+  }
+  return null;
+}
+
+/** 资源包明细里求和剩余积分（/v2/billing/meter/get-user-resource） */
+function wbResourceBalance(json) {
+  const data = json && json.data && typeof json.data === 'object' ? json.data : json;
+  const resp = data && data.Response && typeof data.Response === 'object' ? data.Response : data;
+  const inner = resp && typeof resp === 'object' && resp.Data && typeof resp.Data === 'object' ? resp.Data : null;
+  if (!inner) return null;
+  const accounts = Array.isArray(inner.Accounts) ? inner.Accounts : null;
+  if (!accounts) return null;
+  let total = 0;
+  for (const raw of accounts) {
+    if (!raw || typeof raw !== 'object') continue;
+    const precise = (key) => {
+      const pv = raw[key + 'Precise'];
+      if (typeof pv === 'string' && pv.trim() !== '' && Number.isFinite(Number(pv))) return Number(pv);
+      if (typeof pv === 'number' && Number.isFinite(pv)) return pv;
+      const iv = raw[key];
+      if (typeof iv === 'number' && Number.isFinite(iv)) return iv;
+      if (typeof iv === 'string' && iv.trim() !== '' && Number.isFinite(Number(iv))) return Number(iv);
+      return 0;
+    };
+    const hasCycle = raw.CycleCapacityRemain !== undefined || raw.CycleCapacityRemainPrecise !== undefined;
+    total += Math.max(0, precise(hasCycle ? 'CycleCapacityRemain' : 'CapacityRemain'));
+  }
+  return Math.round(total * 100) / 100;
+}
+
+/**
+ * 查钱包里还能花多少积分（与客户端「我的积分 · 可用积分」一致）。
+ * 先试 summary（data.TotalCredits），再回落资源包明细求和；全失败返回 { balance: null, err }。
+ */
+async function wbCreditsOf(region, at, acct = {}) {
   const pad = (n) => String(n).padStart(2, '0');
   const stamp = (d) => `${String(d.getFullYear()).padStart(4, '0')} ${pad(d.getMonth() + 1)} ${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
   const now = new Date();
-  const body = JSON.stringify({
+  const resourceBody = JSON.stringify({
     PageNumber: 1,
     PageSize: 100,
     ProductCode: 'p_tcaca',
@@ -2003,37 +2096,51 @@ async function wbCreditsOf(region, at) {
     PackageEndTimeRangeBegin: stamp(now),
     PackageEndTimeRangeEnd: stamp(new Date(now.getTime() + 101 * 365 * 24 * 3600 * 1000)),
   });
-  const bases = region.key === 'intl' ? [region.api] : ['https://www.codebuddy.cn', region.api];
+  const uid = String(acct.uid || '').trim();
+  const bases = region.key === 'intl'
+    ? [region.api]
+    : ['https://www.workbuddy.cn', 'https://www.codebuddy.cn', 'https://copilot.tencent.com'];
+  const tries = [];
   for (const base of bases) {
+    tries.push({ base, path: '/billing/meter/get-user-resource-summary', kind: 'summary', body: '{}' });
+  }
+  for (const base of bases) {
+    if (region.key !== 'intl' && base === 'https://www.workbuddy.cn') continue;
+    tries.push({ base, path: '/v2/billing/meter/get-user-resource', kind: 'detail', body: resourceBody });
+  }
+  let err = '';
+  for (const t of tries) {
+    let host = region.domain;
     try {
-      const { json } = await wbFetch(region, '/v2/billing/meter/get-user-resource', {
-        base, headers: authHeader(at), body,
-      });
-      if (!json || Number(json.code ?? 0) !== 0) continue;
-      const data = json.data && typeof json.data === 'object' ? json.data : json;
-      const resp = data.Response && typeof data.Response === 'object' ? data.Response : data;
-      const inner = resp && typeof resp === 'object' && resp.Data && typeof resp.Data === 'object' ? resp.Data : null;
-      if (!inner) continue;
-      const accounts = Array.isArray(inner.Accounts) ? inner.Accounts : [];
-      let total = 0;
-      for (const raw of accounts) {
-        if (!raw || typeof raw !== 'object') continue;
-        const precise = (key) => {
-          const pv = raw[key + 'Precise'];
-          if (typeof pv === 'string' && pv.trim() !== '' && Number.isFinite(Number(pv))) return Number(pv);
-          if (typeof pv === 'number' && Number.isFinite(pv)) return pv;
-          const iv = raw[key];
-          return typeof iv === 'number' && Number.isFinite(iv) ? iv : 0;
-        };
-        const hasCycle = raw.CycleCapacityRemain !== undefined || raw.CycleCapacityRemainPrecise !== undefined;
-        total += Math.max(0, precise(hasCycle ? 'CycleCapacityRemain' : 'CapacityRemain'));
-      }
-      return Math.round(total * 100) / 100;
+      host = new URL(t.base).hostname;
     } catch {
-      /* 换下一个计费基址 */
+      /* 保持默认域 */
+    }
+    const headers = { Authorization: `Bearer ${at}`, Accept: 'application/json' };
+    if (uid) {
+      headers['X-User-Id'] = uid;
+      headers['X-Account-Uid'] = uid;
+    }
+    headers['X-Domain'] = host;
+    try {
+      const { status, json } = await wbFetch(region, t.path, { base: t.base, headers, body: t.body, timeout: 12000 });
+      if (!json) {
+        err = `HTTP ${status} 非 JSON`;
+        continue;
+      }
+      const code = json.code;
+      if (code !== undefined && Number(code) !== 0) {
+        err = `code=${code} ${String(json.msg ?? json.message ?? '').slice(0, 60)}`.trim();
+        continue;
+      }
+      const bal = t.kind === 'summary' ? wbSummaryBalance(json) : wbResourceBalance(json);
+      if (bal != null) return { balance: bal, err: '' };
+      err = '响应里没有积分字段';
+    } catch (e) {
+      err = e && e.message ? String(e.message).slice(0, 80) : '请求失败';
     }
   }
-  return null;
+  return { balance: null, err };
 }
 
 async function doCheckin(region, at) {
@@ -2064,8 +2171,14 @@ async function signinOne(env, acct, { force = false } = {}) {
       const tokens = await refreshTokens(region, acct.refreshToken);
       acct.refreshToken = tokens.refreshToken;
       acct.tokenRefreshedAt = now;
-      const bal = await wbCreditsOf(region, tokens.accessToken);
-      if (bal != null) acct.balance = bal;
+      await ensureWbUid(region, acct, tokens.accessToken);
+      const b = await wbCreditsOf(region, tokens.accessToken, acct);
+      if (b.balance != null) {
+        acct.balance = b.balance;
+        acct.balanceErr = '';
+      } else if (b.err) {
+        acct.balanceErr = b.err;
+      }
       await putAccount(env, acct);
     } catch {
       /* 刷新余额失败不影响跳过 */
@@ -2073,6 +2186,7 @@ async function signinOne(env, acct, { force = false } = {}) {
     return {
       id: acct.id, label: acct.label, state: 'skipped', msg: '今日已完成',
       streak: acct.streak ?? null, total: acct.total ?? null, balance: acct.balance ?? null,
+      balanceErr: acct.balance == null ? (acct.balanceErr ?? null) : null,
     };
   }
 
@@ -2119,8 +2233,12 @@ async function signinOne(env, acct, { force = false } = {}) {
   }
 
   let balance = null;
+  let balanceErr = '';
   try {
-    balance = await wbCreditsOf(region, tokens.accessToken);
+    await ensureWbUid(region, acct, tokens.accessToken);
+    const b = await wbCreditsOf(region, tokens.accessToken, acct);
+    balance = b.balance;
+    balanceErr = b.err || '';
   } catch {
     /* 余额查询失败不影响签到 */
   }
@@ -2129,6 +2247,7 @@ async function signinOne(env, acct, { force = false } = {}) {
   acct.streak = streak;
   acct.total = total;
   acct.balance = balance ?? acct.balance ?? null;
+  acct.balanceErr = balance != null ? '' : (balanceErr || acct.balanceErr || '');
 
   if (result.state === 'error') {
     acct.lastState = 'error';
@@ -2255,6 +2374,7 @@ async function handleList(request, env) {
       streak: a.streak ?? null,
       total: a.total ?? null,
       balance: a.balance ?? null,
+      balanceErr: a.balance == null ? (a.balanceErr ?? null) : null,
       totalSigned: a.totalSigned ?? 0,
       // 永远不返回令牌，连指纹都不给
     });
@@ -4498,7 +4618,7 @@ async function notifyRun(env, result) {
 /* ------------------------------------------------------------------ */
 
 /* 页面版本号：改这个就能确认线上跑的是不是新代码（问「改了怎么没生效」时先看它） */
-const BUILD = '2027.1.1-beta.2';
+const BUILD = '2027.1.1-beta.3';
 
 const PAGE = `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -5099,7 +5219,8 @@ function renderWb(d){
           + '<td class="st" data-label="状态">' + tagWb(a)
             + (m ? '<div class="hint" style="margin:2px 0 0">' + esc(m) + '</div>' : '') + '</td>'
           + '<td class="num" data-label="连签">' + (a.streak==null ? '—' : a.streak + ' 天') + '</td>'
-          + '<td class="num" data-label="余额">' + fmt(a.balance != null ? a.balance : a.total) + '</td>'
+          + '<td class="num" data-label="余额"' + (a.balanceErr ? ' title="' + esc(a.balanceErr) + '"' : '') + '>' + fmt(a.balance != null ? a.balance : a.total)
+            + (a.balance == null && a.balanceErr ? '<div class="hint" style="margin:2px 0 0">余额未取到</div>' : '') + '</td>'
           + '<td class="time" data-label="上次运行">' + (a.lastRun ? esc(a.lastRun.replace('T',' ').slice(5,16)) : '—') + '</td>'
           + '<td data-label="操作"><button data-del="wb|' + esc(a.id) + '">删除</button></td>'
           + '</tr>';
