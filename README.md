@@ -231,7 +231,7 @@ schtasks /Create /SC DAILY /ST 08:10 /TN "签到" /TR "curl.exe -s -X POST https
 
 ## 五、签到结果通知
 
-点顶栏「通知」打开配置，可以添加**多个机器人**（Telegram / QQ / Bark / 元宝机器人 / Email / MCP Webhook 各自独立），每个机器人单独选「汇报账号」：全部账号，或只汇报勾选的账号（例如 1 号 bot 只报 #1，2 号 bot 报 #2 #3 #4）。填完点「发测试」就能立刻验证。
+点顶栏「通知」打开配置，可以添加**多个机器人**（Telegram / QQ / Bark / 元宝机器人 / Email / MCP Webhook / 钉钉机器人各自独立），每个机器人单独选「汇报账号」：全部账号，或只汇报勾选的账号（例如 1 号 bot 只报 #1，2 号 bot 报 #2 #3 #4）。填完点「发测试」就能立刻验证。
 
 ![通知设置：Telegram 与 QQ 机器人，密钥明文回显，下方是本机取 OpenID 的命令](screenshot-notify.png)
 
@@ -253,6 +253,10 @@ App Store 装 [Bark](https://apps.apple.com/app/bark-customed-notifications/id14
 - **Resend API**：填 [resend.com](https://resend.com) 的 API Key、发件人（需已验证域名，未填默认 `onboarding@resend.dev`）和收件人。
 - **Cloudflare 邮件绑定**：在 Cloudflare 配置 Email Routing，给 Worker 绑定变量名为 `SEND_EMAIL` 的 send_email 绑定，发件人用已验证域名邮箱。
 - **SMTP**：填主机、端口（465 TLS / 587 STARTTLS，Cloudflare 禁止 25 端口）、账号、密码和加密方式。
+
+### 钉钉机器人
+
+钉钉群 → 群设置 → 机器人 → 添加机器人 → 自定义，复制 Webhook 地址填进页面；如果机器人安全设置开了「加签」，把 `SEC` 开头的密钥填到「加签密钥」；如果设了「自定义关键词」，把关键词填到「关键词」（发送时会自动加到消息开头）。
 
 ### MCP / Webhook
 

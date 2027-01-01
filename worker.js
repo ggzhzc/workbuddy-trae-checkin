@@ -3830,6 +3830,15 @@ async function notifyChannels(env) {
       }
       return;
     }
+    if (b.type === 'dingtalk') {
+      if (str(b.url)) {
+        out.push({
+          id: str(b.id) || 'bot-' + (i + 1), name, type: 'dingtalk', scope, accountIds,
+          url: str(b.url), secret: str(b.secret), keyword: str(b.keyword),
+        });
+      }
+      return;
+    }
     if (str(b.token) && str(b.chatId)) {
       out.push({
         id: str(b.id) || 'bot-' + (i + 1), name, type: 'telegram', scope, accountIds,
@@ -3846,7 +3855,7 @@ async function notifyConfigForUi(env) {
   const bots = (cfg.bots || []).map((b, i) => ({
     id: String(b.id || 'bot-' + (i + 1)),
     name: String(b.name || (i + 1) + '号bot'),
-    type: ['qq', 'bark', 'yuanbao', 'email', 'mcp'].includes(b.type) ? b.type : 'telegram',
+    type: ['qq', 'bark', 'yuanbao', 'email', 'mcp', 'dingtalk'].includes(b.type) ? b.type : 'telegram',
     enabled: b.enabled !== false,
     scope: b.scope === 'pick' ? 'pick' : 'all',
     accountIds: Array.isArray(b.accountIds) ? b.accountIds.map(String) : [],
@@ -3857,6 +3866,7 @@ async function notifyConfigForUi(env) {
     provider: b.provider || 'resend', to: b.to || '', from: b.from || '',
     apiKey: b.apiKey || '', host: b.host || '', port: b.port || '', user: b.user || '', pass: b.pass || '',
     tls: b.tls || 'auto', url: b.url || '', mcpToken: b.mcpToken || '',
+    keyword: b.keyword || '',
   }));
   return {
     bots,
@@ -4269,6 +4279,31 @@ async function sendMcp(cfg, text) {
   if (r.status >= 400) throw new Error('MCP 通知失败 HTTP ' + r.status + '：' + r.text.slice(0, 120));
 }
 
+/* ---- 钉钉自定义机器人 ---- */
+async function sendDingtalk(cfg, text) {
+  let url = String(cfg.url || '').trim();
+  if (!/^https?:\/\//i.test(url)) throw new Error('钉钉 Webhook 地址不合法');
+  const secret = String(cfg.secret || '').trim();
+  if (secret) {
+    const ts = Date.now();
+    const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(ts + '\n' + secret));
+    const sign = nvB64(new Uint8Array(sig));
+    url += (url.includes('?') ? '&' : '?') + 'timestamp=' + ts + '&sign=' + encodeURIComponent(sign);
+  }
+  let content = String(text || '').slice(0, 3500);
+  const keyword = String(cfg.keyword || '').trim();
+  if (keyword && !content.includes(keyword)) content = keyword + '\n' + content;
+  const r = await notifyFetch(url, {
+    headers: { 'content-type': 'application/json' },
+    body: { msgtype: 'text', text: { content } },
+  });
+  const code = Number(r.json.errcode ?? 0);
+  if (r.status >= 400 || code !== 0) {
+    throw new Error('钉钉发送失败 HTTP ' + r.status + '：' + (r.json.errmsg || r.text.slice(0, 120)));
+  }
+}
+
 /* ---- 汇总文本 ---- */
 const PLATFORM_LABEL = { trae: 'Trae', wb: 'WorkBuddy', qoder: 'Qoder' };
 
@@ -4374,6 +4409,7 @@ async function notifyRun(env, result) {
       else if (bot.type === 'yuanbao') await yuanbaoPush(bot, text);
       else if (bot.type === 'email') await sendEmail(env, bot, text);
       else if (bot.type === 'mcp') await sendMcp(bot, text);
+      else if (bot.type === 'dingtalk') await sendDingtalk(bot, text);
       else await sendTelegram(bot, text);
       return null;
     } catch (e) {
@@ -5390,7 +5426,7 @@ function nvNewBot(){
     token: '', chatId: '', appId: '', secret: '', openid: '', sandbox: false,
     server: '', key: '', appKey: '', appSecret: '',
     provider: 'resend', to: '', from: '', apiKey: '', host: '', port: '', user: '', pass: '', tls: 'auto',
-    url: '', mcpToken: '',
+    url: '', mcpToken: '', keyword: '',
   };
 }
 
@@ -5401,7 +5437,7 @@ function nvEsc(s){
 }
 
 function nvBotHtml(b, idx){
-  var type = ['qq','bark','yuanbao','email','mcp'].indexOf(b.type) >= 0 ? b.type : 'telegram';
+  var type = ['qq','bark','yuanbao','email','mcp','dingtalk'].indexOf(b.type) >= 0 ? b.type : 'telegram';
   var emProvider = b.provider === 'cf' ? 'cf' : b.provider === 'smtp' ? 'smtp' : 'resend';
   var acctHtml = nvAccounts.length
     ? nvAccounts.map(function(a){
@@ -5412,7 +5448,7 @@ function nvBotHtml(b, idx){
   return '<section class="nv-bot" data-id="' + nvEsc(b.id) + '" data-idx="' + idx + '">'
     + '<div class="nv-bot-head">'
     +   '<input class="nv-bname" type="text" maxlength="40" placeholder="' + (idx + 1) + '号bot" value="' + nvEsc(b.name) + '">'
-    +   '<select class="nv-btype"><option value="telegram"' + (type === 'telegram' ? ' selected' : '') + '>Telegram</option><option value="qq"' + (type === 'qq' ? ' selected' : '') + '>QQ 机器人</option><option value="bark"' + (type === 'bark' ? ' selected' : '') + '>Bark (iOS)</option><option value="yuanbao"' + (type === 'yuanbao' ? ' selected' : '') + '>元宝机器人</option><option value="email"' + (type === 'email' ? ' selected' : '') + '>Email</option><option value="mcp"' + (type === 'mcp' ? ' selected' : '') + '>MCP / Webhook</option></select>'
+    +   '<select class="nv-btype"><option value="telegram"' + (type === 'telegram' ? ' selected' : '') + '>Telegram</option><option value="qq"' + (type === 'qq' ? ' selected' : '') + '>QQ 机器人</option><option value="bark"' + (type === 'bark' ? ' selected' : '') + '>Bark (iOS)</option><option value="yuanbao"' + (type === 'yuanbao' ? ' selected' : '') + '>元宝机器人</option><option value="email"' + (type === 'email' ? ' selected' : '') + '>Email</option><option value="mcp"' + (type === 'mcp' ? ' selected' : '') + '>MCP / Webhook</option><option value="dingtalk"' + (type === 'dingtalk' ? ' selected' : '') + '>钉钉机器人</option></select>'
     +   '<label class="nv-bon"><input type="checkbox"' + (b.enabled !== false ? ' checked' : '') + '>启用</label>'
     +   '<button type="button" class="nv-bdel">删除</button>'
     + '</div>'
@@ -5451,6 +5487,11 @@ function nvBotHtml(b, idx){
     +   '<div class="nv-row"><span>地址</span><input class="nv-mcp-url" type="text" placeholder="https://example.com/webhook" autocomplete="off" value="' + nvEsc(b.url) + '"></div>'
     +   '<div class="nv-row"><span>Token</span><input class="nv-mcp-token" type="text" placeholder="可选，Authorization: Bearer ..." autocomplete="off" value="' + nvEsc(b.mcpToken) + '"></div>'
     + '</div>'
+    + '<div class="nv-dt"' + (type === 'dingtalk' ? '' : ' hidden') + '>'
+    +   '<div class="nv-row"><span>Webhook</span><input class="nv-dt-url" type="text" placeholder="https://oapi.dingtalk.com/robot/send?access_token=..." autocomplete="off" value="' + nvEsc(b.url) + '"></div>'
+    +   '<div class="nv-row"><span>加签密钥</span><input class="nv-dt-secret" type="text" placeholder="SEC... 可选，没开加签留空" autocomplete="off" value="' + nvEsc(b.secret) + '"></div>'
+    +   '<div class="nv-row"><span>关键词</span><input class="nv-dt-keyword" type="text" placeholder="可选，机器人安全设置里的自定义关键词" autocomplete="off" value="' + nvEsc(b.keyword) + '"></div>'
+    + '</div>'
     + '<div class="nv-row"><span>汇报账号</span><select class="nv-bscope"><option value="all"' + (b.scope !== 'pick' ? ' selected' : '') + '>全部账号</option><option value="pick"' + (b.scope === 'pick' ? ' selected' : '') + '>只汇报选中的</option></select></div>'
     + '<div class="nv-accts"' + (b.scope === 'pick' ? '' : ' hidden') + '>' + acctHtml + '</div>'
     + '</section>';
@@ -5480,6 +5521,7 @@ function nvRenderBots(){
       card.querySelector('.nv-yb').hidden = v !== 'yuanbao';
       card.querySelector('.nv-em').hidden = v !== 'email';
       card.querySelector('.nv-mcp').hidden = v !== 'mcp';
+      card.querySelector('.nv-dt').hidden = v !== 'dingtalk';
       if(v === 'email') syncEm();
     };
     scopeSel.onchange = function(){
@@ -5530,6 +5572,10 @@ function nvCollectBots(){
     } else if(type === 'mcp'){
       bot.url = card.querySelector('.nv-mcp-url').value.trim();
       bot.mcpToken = card.querySelector('.nv-mcp-token').value.trim();
+    } else if(type === 'dingtalk'){
+      bot.url = card.querySelector('.nv-dt-url').value.trim();
+      bot.secret = card.querySelector('.nv-dt-secret').value.trim();
+      bot.keyword = card.querySelector('.nv-dt-keyword').value.trim();
     } else {
       bot.token = card.querySelector('.nv-tg-token').value.trim();
       bot.chatId = card.querySelector('.nv-tg-chat').value.trim();
@@ -5615,6 +5661,7 @@ if(saved) login(saved);
           <p class="nv-tip"><b>元宝机器人</b>：在元宝 App「我的 Bot」里创建/关联 OpenClaw，复制 AppID 和 AppSecret 填进来；消息会直接推到该 Bot 的创建者（所有者）私聊。</p>
           <p class="nv-tip"><b>Email</b>：支持 Resend API（填 API Key）、Cloudflare 邮件绑定（变量名 <code>SEND_EMAIL</code>）和 SMTP（465 TLS / 587 STARTTLS，Cloudflare 禁止 25 端口）。</p>
           <p class="nv-tip"><b>MCP / Webhook</b>：把汇总以 JSON <code>{ event, title, text, at }</code> POST 到指定地址，可选 Bearer Token；另外 Worker 也提供 <code>/mcp</code> MCP Server 端点（需带管理员 Token）。</p>
+          <p class="nv-tip"><b>钉钉机器人</b>：钉钉群 → 添加机器人 → 自定义 → 复制 Webhook 地址；开了「加签」就填 SEC 开头的密钥，设了「自定义关键词」就填关键词（会自动加到消息开头）。</p>
           <p class="nv-tip"><b>QQ 机器人怎么拿 OpenID</b>：本机终端跑下面这条，然后给机器人发条私聊消息，它会直接打印 OpenID。</p>
           <div class="nv-os" id="qqHelperOs">
             <button type="button" data-os="win" class="on">Windows</button>
@@ -5803,7 +5850,7 @@ export default {
           const rawId = String(b?.id || '').trim();
           const id = rawId || 'bot-' + Date.now().toString(36) + '-' + i;
           const old = prevById.get(id) || {};
-          const type = ['qq', 'bark', 'yuanbao', 'email', 'mcp'].includes(b?.type) ? b.type : 'telegram';
+          const type = ['qq', 'bark', 'yuanbao', 'email', 'mcp', 'dingtalk'].includes(b?.type) ? b.type : 'telegram';
           const base = {
             id,
             name: String(b?.name ?? '').trim().slice(0, 40) || (i + 1) + '号bot',
@@ -5831,6 +5878,14 @@ export default {
               ...base,
               url: String(b?.url ?? '').trim(),
               mcpToken: pick(b, 'mcpToken', old),
+            };
+          }
+          if (type === 'dingtalk') {
+            return {
+              ...base,
+              url: String(b?.url ?? '').trim(),
+              secret: pick(b, 'secret', old),
+              keyword: String(b?.keyword ?? '').trim(),
             };
           }
           if (type === 'yuanbao') {
@@ -5891,6 +5946,7 @@ export default {
             else if (bot.type === 'yuanbao') await yuanbaoPush(bot, text);
             else if (bot.type === 'email') await sendEmail(env, bot, text);
             else if (bot.type === 'mcp') await sendMcp(bot, text);
+            else if (bot.type === 'dingtalk') await sendDingtalk(bot, text);
             else await sendTelegram(bot, text);
             return null;
           } catch (e) {
