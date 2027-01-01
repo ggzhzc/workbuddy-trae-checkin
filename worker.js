@@ -4498,7 +4498,7 @@ async function notifyRun(env, result) {
 /* ------------------------------------------------------------------ */
 
 /* 页面版本号：改这个就能确认线上跑的是不是新代码（问「改了怎么没生效」时先看它） */
-const BUILD = '2027.1.1-beta.1';
+const BUILD = '2027.1.1-beta.2';
 
 const PAGE = `<!DOCTYPE html>
 <html lang="zh-CN">
