@@ -3613,58 +3613,88 @@ async function nvOpen(env, text) {
   return JSON.parse(new TextDecoder().decode(pt));
 }
 
+/* 把旧版单 Telegram / 单 QQ 配置迁移成多机器人列表 */
+function normalizeNotifyConfig(cfg) {
+  if (Array.isArray(cfg?.bots)) {
+    return { bots: cfg.bots.filter((b) => b && typeof b === 'object') };
+  }
+  const bots = [];
+  const t = cfg?.telegram;
+  if (t && (t.token || t.chatId)) {
+    bots.push({
+      id: 'legacy-telegram', name: 'Telegram', type: 'telegram', enabled: t.enabled !== false,
+      scope: 'all', accountIds: [], token: t.token || '', chatId: t.chatId || '',
+    });
+  }
+  const q = cfg?.qq;
+  if (q && (q.appId || q.openid || q.secret)) {
+    bots.push({
+      id: 'legacy-qq', name: 'QQ 机器人', type: 'qq', enabled: q.enabled !== false,
+      scope: 'all', accountIds: [], appId: q.appId || '', secret: q.secret || '',
+      openid: q.openid || '', sandbox: !!q.sandbox,
+    });
+  }
+  return { bots };
+}
+
 async function loadNotifyConfig(env) {
   try {
     const raw = await kvFor(env, 'notify:').get(NOTIFY_KEY);
-    if (raw) return await nvOpen(env, raw);
+    if (raw) return normalizeNotifyConfig(await nvOpen(env, raw));
   } catch {
     /* 解不开就当没配过 */
   }
-  return envNotifyDefaults(env);
+  return normalizeNotifyConfig(envNotifyDefaults(env));
 }
 
 async function saveNotifyConfig(env, cfg) {
   await kvFor(env, 'notify:').put(NOTIFY_KEY, await nvSeal(env, cfg));
 }
 
-/** 把配置收敛成「能直接发」的渠道对象 */
+/** 把配置收敛成「能直接发」的机器人列表（每个机器人可带账号范围） */
 async function notifyChannels(env) {
   const cfg = await loadNotifyConfig(env);
-  const ch = {};
+  const out = [];
   const str = (v) => String(v || '').trim();
-
-  const t = cfg.telegram || {};
-  if (t.enabled !== false && str(t.token) && str(t.chatId)) {
-    ch.telegram = { token: str(t.token), chatId: str(t.chatId) };
-  }
-
-  const q = cfg.qq || {};
-  if (q.enabled !== false && str(q.appId) && str(q.secret) && str(q.openid)) {
-    ch.qq = {
-      appId: str(q.appId),
-      secret: str(q.secret),
-      openid: str(q.openid),
-      sandbox: !!q.sandbox,
-    };
-  }
-
-  return ch;
+  (cfg.bots || []).forEach((b, i) => {
+    if (!b || b.enabled === false) return;
+    const name = str(b.name) || (i + 1) + '号bot';
+    const scope = b.scope === 'pick' ? 'pick' : 'all';
+    const accountIds = Array.isArray(b.accountIds) ? b.accountIds.map(String).filter(Boolean) : [];
+    if (b.type === 'qq') {
+      if (str(b.appId) && str(b.secret) && str(b.openid)) {
+        out.push({
+          id: str(b.id) || 'bot-' + (i + 1), name, type: 'qq', scope, accountIds,
+          appId: str(b.appId), secret: str(b.secret), openid: str(b.openid), sandbox: !!b.sandbox,
+        });
+      }
+      return;
+    }
+    if (str(b.token) && str(b.chatId)) {
+      out.push({
+        id: str(b.id) || 'bot-' + (i + 1), name, type: 'telegram', scope, accountIds,
+        token: str(b.token), chatId: str(b.chatId),
+      });
+    }
+  });
+  return out;
 }
 
-/** 给前端看：密码类字段只回「有没有配」，不回明文 */
+/** 给前端看：配置要 admin token 才能调，明文字段照常返回方便核对/修改 */
 async function notifyConfigForUi(env) {
   const cfg = await loadNotifyConfig(env);
-  const mask = (v) => (v ? '已配置 ·' + String(v).slice(-4) : '');
-  const t = cfg.telegram || {};
-  const q = cfg.qq || {};
+  const bots = (cfg.bots || []).map((b, i) => ({
+    id: String(b.id || 'bot-' + (i + 1)),
+    name: String(b.name || (i + 1) + '号bot'),
+    type: b.type === 'qq' ? 'qq' : 'telegram',
+    enabled: b.enabled !== false,
+    scope: b.scope === 'pick' ? 'pick' : 'all',
+    accountIds: Array.isArray(b.accountIds) ? b.accountIds.map(String) : [],
+    token: b.token || '', chatId: b.chatId || '',
+    appId: b.appId || '', secret: b.secret || '', openid: b.openid || '', sandbox: !!b.sandbox,
+  }));
   return {
-    // 明文字段：这个接口要 admin token 才能调，方便用户下次打开核对/修改
-    telegram: { enabled: t.enabled !== false, token: t.token || '', chatId: t.chatId || '', tokenSet: !!t.token },
-    qq: {
-      enabled: q.enabled !== false,
-      appId: q.appId || '', secret: q.secret || '', secretSet: !!q.secret,
-      openid: q.openid || '', sandbox: !!q.sandbox,
-    },
+    bots,
     fromEnv: !(await kvFor(env, 'notify:').get(NOTIFY_KEY)),
   };
 }
@@ -3744,22 +3774,30 @@ function tally(d) {
   return { ok, skip, bad, total: rs.length };
 }
 
-function formatReport(result) {
+function formatReport(result, allowed = null) {
   const lines = [];
   const at = String(result.at || '').replace(' +08:00', '');
   lines.push('📋 签到完成 · ' + (at ? at.slice(5, 16) : ''));
 
   let anyBad = false;
+  let matched = 0;
   for (const key of ['trae', 'wb', 'qoder']) {
     const d = result[key];
     const name = PLATFORM_LABEL[key];
     if (!d) continue;
+    // 指定账号的机器人：这个平台一个都没选就整段跳过
+    const hasScoped = !allowed || [...allowed].some((k) => k.startsWith(key + ':'));
+    if (!hasScoped) continue;
     if (d.error) {
       lines.push(`${name}  ❌ ${String(d.error).slice(0, 90)}`);
       anyBad = true;
       continue;
     }
-    const t = tally(d);
+    const allRs = Array.isArray(d.results) ? d.results : [];
+    const rs = allowed ? allRs.filter((r) => allowed.has(key + ':' + r.id)) : allRs;
+    if (allowed && !rs.length) continue;
+    matched += rs.length;
+    const t = tally({ results: rs });
     if (!t.total) { lines.push(`${name}  — 没有账号`); continue; }
     const mark = t.bad ? '⚠️' : '✅';
     if (t.bad) anyBad = true;
@@ -3772,29 +3810,40 @@ function formatReport(result) {
     // 只有「全部是新签」时才不写后缀，其余情况都说明清楚
     const suffix = extra.length > 1 || t.skip || t.bad ? ' · ' + extra.join(' · ') : '';
     lines.push(`${name}  ${mark} ${done}/${t.total}${suffix}`);
-    for (const r of (d.results || []).slice(0, 6)) {
+    for (const r of rs.slice(0, 6)) {
       if (r.state === 'checked' && r.msg) lines.push('   · ' + r.label + ' ' + String(r.msg).slice(0, 60));
       else if (r.state !== 'checked' && r.state !== 'skipped' && r.msg) {
         lines.push('   · ' + r.label + ' ' + String(r.msg).slice(0, 60));
       }
     }
-    if ((d.results || []).length > 6) lines.push('   · …还有 ' + (d.results.length - 6) + ' 个');
+    if (rs.length > 6) lines.push('   · …还有 ' + (rs.length - 6) + ' 个');
   }
+  // 指定账号范围但一条都没匹配到：这个机器人不发消息
+  if (allowed && !matched && !anyBad) return '';
   if (anyBad) lines.push('', '需要处理的部分可以打开控制台看一眼。');
   return lines.join('\n');
 }
 
 async function notifyRun(env, result) {
-  const ch = await notifyChannels(env);
-  if (!ch.telegram && !ch.qq) return { skipped: true };
+  const bots = await notifyChannels(env);
+  if (!bots.length) return { skipped: true };
 
-  const text = formatReport(result);
-  const jobs = [];
-  if (ch.telegram) jobs.push(sendTelegram(ch.telegram, text).then(() => null, (e) => 'Telegram：' + (e.message || e)));
-  if (ch.qq) jobs.push(sendQQ(ch.qq, text).then(() => null, (e) => 'QQ：' + (e.message || e)));
+  const names = bots.map((b) => b.name);
+  const jobs = bots.map(async (bot) => {
+    try {
+      const allowed = bot.scope === 'pick' ? new Set(bot.accountIds) : null;
+      const text = formatReport(result, allowed);
+      if (!text) return null;
+      if (bot.type === 'qq') await sendQQ(bot, text);
+      else await sendTelegram(bot, text);
+      return null;
+    } catch (e) {
+      return bot.name + '：' + (e.message || e);
+    }
+  });
 
   const errors = (await Promise.all(jobs)).filter(Boolean);
-  return errors.length ? { errors } : { ok: true, channels: Object.keys(ch) };
+  return errors.length ? { errors, channels: names } : { ok: true, channels: names };
 }
 
 /* ------------------------------------------------------------------ */
@@ -3802,7 +3851,7 @@ async function notifyRun(env, result) {
 /* ------------------------------------------------------------------ */
 
 /* 页面版本号：改这个就能确认线上跑的是不是新代码（问「改了怎么没生效」时先看它） */
-const BUILD = '2026-11-02';
+const BUILD = '2027-01-01';
 
 const PAGE = `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -4054,6 +4103,25 @@ const PAGE = `<!DOCTYPE html>
   .nv-foot{display:flex;align-items:center;gap:10px;padding:12px 18px;border-top:1px solid var(--line);background:var(--surface-2)}
   .nv-foot button{padding:8px 16px;font-size:13px}
   .nv-msg{flex:1;font-size:12px;color:var(--dim);min-height:16px}
+  .nv-top{display:flex;align-items:center;gap:10px;padding:12px 0 2px}
+  .nv-top button{padding:6px 12px;font-size:12.5px}
+  .nv-bot{border:1px solid var(--line);border-radius:12px;padding:11px 12px 8px;margin:10px 0;background:var(--surface-2)}
+  .nv-bot-head{display:flex;align-items:center;gap:7px;margin-bottom:8px;flex-wrap:wrap}
+  .nv-bot-head .nv-bname{flex:1;min-width:80px}
+  .nv-bot-head input[type=text],.nv-bot-head select,.nv-bot .nv-row input,.nv-bot .nv-row select{
+    font-size:12.5px;padding:7px 9px;border-radius:8px;border:1px solid var(--line-2);
+    background:var(--surface);color:var(--txt);min-width:0}
+  .nv-bot-head .nv-bname{font-weight:600}
+  .nv-bot-head select{flex:none}
+  .nv-bon{display:flex;align-items:center;gap:4px;font-size:12px;color:var(--dim);cursor:pointer;white-space:nowrap}
+  .nv-bon input{accent-color:var(--pri)}
+  .nv-bdel{flex:none;padding:5px 9px;font-size:11.5px;border-radius:7px;box-shadow:none;color:var(--bad)}
+  .nv-bot .nv-row{margin-bottom:6px}
+  .nv-bot .nv-row>span{width:64px}
+  .nv-accts{max-height:158px;overflow:auto;margin-top:6px;padding:6px 8px;border:1px solid var(--line);
+    border-radius:9px;background:var(--surface)}
+  .nv-acc{display:flex;align-items:center;gap:7px;padding:3px 0;font-size:12px;cursor:pointer;line-height:1.5}
+  .nv-acc input{width:14px;height:14px;flex:none;accent-color:var(--pri);cursor:pointer}
 
 </style>
 </head>
@@ -4773,23 +4841,125 @@ $('#loginbtn').onclick = function(){ login($('#pwd').value); };
 $('#pwd').onkeydown = function(e){ if(e.key === 'Enter') login($('#pwd').value); };
 $('#logout').onclick = function(){ if(confirm('退出登录？')) logout(''); };
 /* ---------------- 通知设置 ---------------- */
+var nvBots = [];
+var nvAccounts = [];
+
+function nvNewBot(){
+  return {
+    id: 'bot-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6),
+    name: '', type: 'telegram', enabled: true, scope: 'all', accountIds: [],
+    token: '', chatId: '', appId: '', secret: '', openid: '', sandbox: false,
+  };
+}
+
+function nvEsc(s){
+  return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){
+    return ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' })[c];
+  });
+}
+
+function nvBotHtml(b, idx){
+  var tg = b.type !== 'qq';
+  var acctHtml = nvAccounts.length
+    ? nvAccounts.map(function(a){
+        var on = (b.accountIds || []).indexOf(a.key) >= 0;
+        return '<label class="nv-acc"><input type="checkbox" value="' + nvEsc(a.key) + '"' + (on ? ' checked' : '') + '><span>' + nvEsc(a.label) + '</span></label>';
+      }).join('')
+    : '<div class="nv-tip">还没有账号</div>';
+  return '<section class="nv-bot" data-id="' + nvEsc(b.id) + '" data-idx="' + idx + '">'
+    + '<div class="nv-bot-head">'
+    +   '<input class="nv-bname" type="text" maxlength="40" placeholder="' + (idx + 1) + '号bot" value="' + nvEsc(b.name) + '">'
+    +   '<select class="nv-btype"><option value="telegram"' + (tg ? ' selected' : '') + '>Telegram</option><option value="qq"' + (!tg ? ' selected' : '') + '>QQ 机器人</option></select>'
+    +   '<label class="nv-bon"><input type="checkbox"' + (b.enabled !== false ? ' checked' : '') + '>启用</label>'
+    +   '<button type="button" class="nv-bdel">删除</button>'
+    + '</div>'
+    + '<div class="nv-tg"' + (tg ? '' : ' hidden') + '>'
+    +   '<div class="nv-row"><span>Bot Token</span><input class="nv-tg-token" type="text" placeholder="123456:ABC-DEF..." autocomplete="off" value="' + nvEsc(b.token) + '"></div>'
+    +   '<div class="nv-row"><span>Chat ID</span><input class="nv-tg-chat" type="text" placeholder="123456789" autocomplete="off" value="' + nvEsc(b.chatId) + '"></div>'
+    + '</div>'
+    + '<div class="nv-qq"' + (tg ? ' hidden' : '') + '>'
+    +   '<div class="nv-row"><span>AppID</span><input class="nv-qq-app" type="text" placeholder="q.qq.com 创建机器人后获得" autocomplete="off" value="' + nvEsc(b.appId) + '"></div>'
+    +   '<div class="nv-row"><span>AppSecret</span><input class="nv-qq-sec" type="text" placeholder="同一页面的 AppSecret" autocomplete="off" value="' + nvEsc(b.secret) + '"></div>'
+    +   '<div class="nv-row"><span>OpenID</span><input class="nv-qq-open" type="text" placeholder="user_openid，不是 QQ 号" autocomplete="off" value="' + nvEsc(b.openid) + '"></div>'
+    + '</div>'
+    + '<div class="nv-row"><span>汇报账号</span><select class="nv-bscope"><option value="all"' + (b.scope !== 'pick' ? ' selected' : '') + '>全部账号</option><option value="pick"' + (b.scope === 'pick' ? ' selected' : '') + '>只汇报选中的</option></select></div>'
+    + '<div class="nv-accts"' + (b.scope === 'pick' ? '' : ' hidden') + '>' + acctHtml + '</div>'
+    + '</section>';
+}
+
+function nvRenderBots(){
+  var box = document.getElementById('nvBots');
+  if(!box) return;
+  if(!nvBots.length) nvBots = [nvNewBot()];
+  box.innerHTML = nvBots.map(nvBotHtml).join('');
+  box.querySelectorAll('.nv-bot').forEach(function(card){
+    var typeSel = card.querySelector('.nv-btype');
+    var scopeSel = card.querySelector('.nv-bscope');
+    typeSel.onchange = function(){
+      var tg = typeSel.value !== 'qq';
+      card.querySelector('.nv-tg').hidden = !tg;
+      card.querySelector('.nv-qq').hidden = tg;
+    };
+    scopeSel.onchange = function(){
+      card.querySelector('.nv-accts').hidden = scopeSel.value !== 'pick';
+    };
+    card.querySelector('.nv-bdel').onclick = function(){
+      nvBots.splice(Number(card.dataset.idx), 1);
+      nvRenderBots();
+    };
+  });
+}
+
+function nvCollectBots(){
+  var out = [];
+  document.querySelectorAll('#nvBots .nv-bot').forEach(function(card){
+    var type = card.querySelector('.nv-btype').value;
+    var scope = card.querySelector('.nv-bscope').value;
+    var ids = [];
+    card.querySelectorAll('.nv-accts input:checked').forEach(function(cb){ ids.push(cb.value); });
+    var bot = {
+      id: card.dataset.id,
+      name: card.querySelector('.nv-bname').value.trim(),
+      type: type,
+      enabled: card.querySelector('.nv-bon input').checked,
+      scope: scope,
+      accountIds: scope === 'pick' ? ids : [],
+    };
+    if(type === 'qq'){
+      bot.appId = card.querySelector('.nv-qq-app').value.trim();
+      bot.secret = card.querySelector('.nv-qq-sec').value.trim();
+      bot.openid = card.querySelector('.nv-qq-open').value.trim();
+    } else {
+      bot.token = card.querySelector('.nv-tg-token').value.trim();
+      bot.chatId = card.querySelector('.nv-tg-chat').value.trim();
+    }
+    out.push(bot);
+  });
+  return out;
+}
+
 function nvOpen(){
   $('#nvModal').hidden = false;
   $('#nvMsg').textContent = '';
-  api('/api/notify').then(function(c){
-    var tg = c.telegram || {}, qq = c.qq || {};
-    $('#tgOn').checked = tg.enabled !== false;
-    $('#tgChat').value = tg.chatId || '';
-    $('#tgToken').value = tg.token || '';
-    $('#tgToken').placeholder = '123456:ABC-DEF...';
-
-    $('#qqOn').checked = qq.enabled !== false;
-    $('#qqAppId').value = qq.appId || '';
-    $('#qqOpenid').value = qq.openid || '';
+  Promise.all([
+    api('/api/notify'),
+    api('/trae/api/list').catch(function(){ return { accounts: [] }; }),
+    api('/wb/api/list').catch(function(){ return { accounts: [] }; }),
+    api('/qoder/api/list').catch(function(){ return { accounts: [] }; }),
+  ]).then(function(res){
+    var c = res[0] || {};
+    nvAccounts = [];
+    var n = 0;
+    [['trae', 'Trae', res[1]], ['wb', 'WorkBuddy', res[2]], ['qoder', 'Qoder', res[3]]].forEach(function(item){
+      var p = item[0], pname = item[1], d = item[2] || {};
+      (d.accounts || []).forEach(function(a){
+        n++;
+        nvAccounts.push({ key: p + ':' + a.id, label: '#' + n + ' ' + pname + ' · ' + (a.label || a.id) });
+      });
+    });
+    nvBots = Array.isArray(c.bots) && c.bots.length ? c.bots : [nvNewBot()];
+    nvRenderBots();
     if(window.renderHelperCmds) window.renderHelperCmds();
-    $('#qqSecret').value = qq.secret || '';
-    $('#qqSecret').placeholder = 'AppSecret';
-
     if(c.fromEnv){ $('#nvMsg').textContent = '当前读的是环境变量，保存后会改存到 KV。'; }
   }).catch(function(e){
     $('#nvMsg').textContent = String(e.message || e);
@@ -4797,19 +4967,7 @@ function nvOpen(){
 }
 
 function nvPayload(){
-  return {
-    telegram: {
-      enabled: $('#tgOn').checked,
-      token: $('#tgToken').value.trim(),
-      chatId: $('#tgChat').value.trim(),
-    },
-    qq: {
-      enabled: $('#qqOn').checked,
-      appId: $('#qqAppId').value.trim(),
-      secret: $('#qqSecret').value.trim(),
-      openid: $('#qqOpenid').value.trim(),
-    },
-  };
+  return { bots: nvCollectBots() };
 }
 
 function nvSave(){
@@ -4844,19 +5002,15 @@ if(saved) login(saved);
         <button type="button" class="nv-x" id="nvClose">×</button>
       </div>
       <div class="nv-body">
-        <section class="nv-sec">
-          <label class="nv-h"><input type="checkbox" id="tgOn"> Telegram</label>
-          <div class="nv-row"><span>Bot Token</span><input id="tgToken" placeholder="123456:ABC-DEF..." autocomplete="off"></div>
-          <div class="nv-row"><span>Chat ID</span><input id="tgChat" placeholder="123456789" autocomplete="off"></div>
-          <p class="nv-tip">找 <b>@BotFather</b> 发 <code>/newbot</code> 拿 Token；先给 bot 发条消息，再访问 <code>api.telegram.org/bot&lt;token&gt;/getUpdates</code> 取 chat id。</p>
-        </section>
+        <div class="nv-top">
+          <button type="button" id="nvAddBot">+ 添加机器人</button>
+          <span class="nv-tip" style="margin:0">每个机器人可单独选择汇报哪些账号（如 1 号只报 #1，2 号报 #2 #3 #4）</span>
+        </div>
+        <div id="nvBots"></div>
 
         <section class="nv-sec">
-          <label class="nv-h"><input type="checkbox" id="qqOn"> QQ 机器人</label>
-          <div class="nv-row"><span>AppID</span><input id="qqAppId" placeholder="q.qq.com 创建机器人后获得" autocomplete="off"></div>
-          <div class="nv-row"><span>AppSecret</span><input id="qqSecret" type="text" placeholder="同一页面的 AppSecret" autocomplete="off"></div>
-          <div class="nv-row"><span>OpenID</span><input id="qqOpenid" placeholder="user_openid，不是 QQ 号" autocomplete="off"></div>
-          <p class="nv-tip"><b>怎么拿</b>：本机终端跑下面这条，然后给机器人发条私聊消息，它会直接打印 OpenID。</p>
+          <p class="nv-tip"><b>Telegram</b>：找 <b>@BotFather</b> 发 <code>/newbot</code> 拿 Token；先给 bot 发条消息，再访问 <code>api.telegram.org/bot&lt;token&gt;/getUpdates</code> 取 chat id。</p>
+          <p class="nv-tip"><b>QQ 机器人怎么拿 OpenID</b>：本机终端跑下面这条，然后给机器人发条私聊消息，它会直接打印 OpenID。</p>
           <div class="nv-os" id="qqHelperOs">
             <button type="button" data-os="win" class="on">Windows</button>
             <button type="button" data-os="mac">macOS / Linux</button>
@@ -4914,6 +5068,9 @@ if(saved) login(saved);
 
   var open = document.getElementById('notifyOpen');
   if(open) open.onclick = nvOpen;
+
+  var addBot = document.getElementById('nvAddBot');
+  if(addBot) addBot.onclick = function(){ nvBots.push(nvNewBot()); nvRenderBots(); };
 
   var close = document.getElementById('nvClose');
   if(close) close.onclick = function(){ document.getElementById('nvModal').hidden = true; };
@@ -5027,50 +5184,75 @@ export default {
         if (!a.ok) return a.res;
         const body = await request.json().catch(() => ({}));
         const prev = await loadNotifyConfig(env);
+        const prevById = new Map((prev.bots || []).map((b) => [String(b.id || ''), b]));
         const pick = (next, key, fallback) => {
           const v = String(next?.[key] ?? '').trim();
           return v || String(fallback?.[key] ?? '');
         };
 
-        const tIn = body.telegram || {};
-        const qIn = body.qq || {};
+        const inBots = Array.isArray(body.bots) ? body.bots : [];
+        const bots = inBots.map((b, i) => {
+          const rawId = String(b?.id || '').trim();
+          const id = rawId || 'bot-' + Date.now().toString(36) + '-' + i;
+          const old = prevById.get(id) || {};
+          const type = b?.type === 'qq' ? 'qq' : 'telegram';
+          const base = {
+            id,
+            name: String(b?.name ?? '').trim().slice(0, 40) || (i + 1) + '号bot',
+            type,
+            enabled: b?.enabled !== false,
+            scope: b?.scope === 'pick' ? 'pick' : 'all',
+            accountIds: Array.isArray(b?.accountIds) ? b.accountIds.map(String).filter(Boolean) : [],
+          };
+          if (type === 'qq') {
+            return {
+              ...base,
+              appId: String(b?.appId ?? '').trim(),
+              secret: pick(b, 'secret', old),
+              openid: String(b?.openid ?? '').trim(),
+              sandbox: !!b?.sandbox,
+            };
+          }
+          return {
+            ...base,
+            token: pick(b, 'token', old),
+            chatId: String(b?.chatId ?? '').trim(),
+          };
+        });
 
-        const cfg = {
-          telegram: {
-            enabled: tIn.enabled !== false,
-            token: pick(tIn, 'token', prev.telegram),
-            chatId: String(tIn.chatId ?? '').trim(),
-          },
-          qq: {
-            enabled: qIn.enabled !== false,
-            appId: String(qIn.appId ?? '').trim(),
-            secret: pick(qIn, 'secret', prev.qq),
-            openid: String(qIn.openid ?? '').trim(),
-            sandbox: !!qIn.sandbox,
-          },
-        };
-        await saveNotifyConfig(env, cfg);
+        await saveNotifyConfig(env, { bots });
 
         const ch = await notifyChannels(env);
-        return json({ ok: true, channels: Object.keys(ch) });
+        return json({ ok: true, channels: ch.map((b) => b.name) });
       }
 
       // 按当前环境变量发一条示例通知，用来验证配置对不对（不用等定时任务）
       if (path === '/api/notify/test' && method === 'POST') {
         const a = requireAdmin(request, env);
         if (!a.ok) return a.res;
-        const ch = await notifyChannels(env);
-        if (!Object.keys(ch).length) {
+        const bots = await notifyChannels(env);
+        if (!bots.length) {
           return json({ error: '还没有配置通知渠道：先在页面里把 Telegram 或 QQ 机器人填好' }, 400);
         }
         const demo = {
           at: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
-          trae: { results: [{ label: '示例账号', state: 'checked', msg: '+50 积分' }] },
-          wb: { results: [{ label: '示例主号', state: 'skipped', msg: '今日已完成' }] },
-          qoder: { results: [{ label: '示例号', state: 'checked', msg: '领取成功 +100 credits' }] },
+          trae: { results: [{ id: 'demo', label: '示例账号', state: 'checked', msg: '+50 积分' }] },
+          wb: { results: [{ id: 'demo', label: '示例主号', state: 'skipped', msg: '今日已完成' }] },
+          qoder: { results: [{ id: 'demo', label: '示例号', state: 'checked', msg: '领取成功 +100 credits' }] },
         };
-        const r = await notifyRun(env, demo);
-        return json({ ...r, channels: Object.keys(ch) });
+        const text = formatReport(demo, null);
+        const jobs = bots.map(async (bot) => {
+          try {
+            if (bot.type === 'qq') await sendQQ(bot, text);
+            else await sendTelegram(bot, text);
+            return null;
+          } catch (e) {
+            return bot.name + '：' + (e.message || e);
+          }
+        });
+        const errors = (await Promise.all(jobs)).filter(Boolean);
+        const r = errors.length ? { errors } : { ok: true };
+        return json({ ...r, channels: bots.map((b) => b.name) });
       }
 
       // 平台命名空间：/trae/api/* → 模块内的 /api/*
