@@ -200,7 +200,7 @@ schtasks /Create /SC DAILY /ST 08:10 /TN "签到" /TR "curl.exe -s -X POST https
 
 ## 五、签到结果通知
 
-点顶栏「通知」打开配置，可以添加**多个机器人**（Telegram / QQ / Bark 各自独立），每个机器人单独选「汇报账号」：全部账号，或只汇报勾选的账号（例如 1 号 bot 只报 #1，2 号 bot 报 #2 #3 #4）。填完点「发测试」就能立刻验证。
+点顶栏「通知」打开配置，可以添加**多个机器人**（Telegram / QQ / Bark / 元宝机器人各自独立），每个机器人单独选「汇报账号」：全部账号，或只汇报勾选的账号（例如 1 号 bot 只报 #1，2 号 bot 报 #2 #3 #4）。填完点「发测试」就能立刻验证。
 
 ![通知设置：Telegram 与 QQ 机器人，密钥明文回显，下方是本机取 OpenID 的命令](screenshot-notify.png)
 
@@ -214,6 +214,10 @@ schtasks /Create /SC DAILY /ST 08:10 /TN "签到" /TR "curl.exe -s -X POST https
 ### Bark（iOS 推送）
 
 App Store 装 [Bark](https://apps.apple.com/app/bark-customed-notifications/id1403753865)，打开 App 首页复制推送地址里的那串 **Device Key** 填进页面；自建服务就把「服务器」改成自己的地址（默认 `https://api.day.app`）。
+
+### 元宝机器人
+
+在元宝 App 的「我的 Bot」里创建或关联 OpenClaw，复制 **AppID** 和 **AppSecret** 填进页面即可。Worker 会先换 token，再通过元宝 Bot WebSocket 查询 Bot 所有者并私聊推送签到汇总。
 
 ### QQ 官方机器人
 

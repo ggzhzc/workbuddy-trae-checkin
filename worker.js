@@ -3682,6 +3682,15 @@ async function notifyChannels(env) {
       }
       return;
     }
+    if (b.type === 'yuanbao') {
+      if (str(b.appKey) && str(b.appSecret)) {
+        out.push({
+          id: str(b.id) || 'bot-' + (i + 1), name, type: 'yuanbao', scope, accountIds,
+          appKey: str(b.appKey), appSecret: str(b.appSecret),
+        });
+      }
+      return;
+    }
     if (str(b.token) && str(b.chatId)) {
       out.push({
         id: str(b.id) || 'bot-' + (i + 1), name, type: 'telegram', scope, accountIds,
@@ -3698,13 +3707,14 @@ async function notifyConfigForUi(env) {
   const bots = (cfg.bots || []).map((b, i) => ({
     id: String(b.id || 'bot-' + (i + 1)),
     name: String(b.name || (i + 1) + '号bot'),
-    type: b.type === 'qq' ? 'qq' : b.type === 'bark' ? 'bark' : 'telegram',
+    type: b.type === 'qq' ? 'qq' : b.type === 'bark' ? 'bark' : b.type === 'yuanbao' ? 'yuanbao' : 'telegram',
     enabled: b.enabled !== false,
     scope: b.scope === 'pick' ? 'pick' : 'all',
     accountIds: Array.isArray(b.accountIds) ? b.accountIds.map(String) : [],
     token: b.token || '', chatId: b.chatId || '',
     appId: b.appId || '', secret: b.secret || '', openid: b.openid || '', sandbox: !!b.sandbox,
     server: b.server || '', key: b.key || '',
+    appKey: b.appKey || '', appSecret: b.appSecret || '',
   }));
   return {
     bots,
@@ -3787,6 +3797,193 @@ async function sendBark(cfg, text) {
   if (r.status >= 400 || (code && code !== 200)) {
     throw new Error('Bark 发送失败 HTTP ' + r.status + '：' + (r.json.message || r.text.slice(0, 120)));
   }
+}
+
+/* ---- 元宝机器人（腾讯元宝 Bot：sign-token + WebSocket 推送） ---- */
+const YB_API = 'https://bot.yuanbao.tencent.com';
+const YB_WS = 'wss://bot-wss.yuanbao.tencent.com/wss/connection';
+const YB_BIZ_MODULE = 'yuanbao_openclaw_proxy';
+
+function ybVarint(v) {
+  v = BigInt(v);
+  const out = [];
+  while (true) {
+    const b = Number(v & 0x7fn);
+    v >>= 7n;
+    if (v) out.push(b | 0x80);
+    else { out.push(b); break; }
+  }
+  return Uint8Array.from(out);
+}
+function ybConcat(arrs) {
+  let len = 0;
+  for (const a of arrs) len += a.length;
+  const out = new Uint8Array(len);
+  let o = 0;
+  for (const a of arrs) { out.set(a, o); o += a.length; }
+  return out;
+}
+function ybFieldVarint(num, val) {
+  return ybConcat([ybVarint(num * 8), ybVarint(val)]);
+}
+function ybFieldBytes(num, bytes) {
+  if (!bytes || !bytes.length) return new Uint8Array(0);
+  return ybConcat([ybVarint(num * 8 + 2), ybVarint(bytes.length), bytes]);
+}
+function ybFieldStr(num, s) {
+  if (!s) return new Uint8Array(0);
+  return ybFieldBytes(num, new TextEncoder().encode(String(s)));
+}
+function ybReadVarint(buf, pos) {
+  let v = 0n, shift = 0n, p = pos;
+  while (true) {
+    const b = buf[p++];
+    v |= BigInt(b & 0x7f) << shift;
+    if (!(b & 0x80)) break;
+    shift += 7n;
+  }
+  return [Number(v), p];
+}
+function ybParseFields(buf) {
+  const out = [];
+  let p = 0;
+  while (p < buf.length) {
+    let tag;
+    [tag, p] = ybReadVarint(buf, p);
+    const num = tag >> 3, wt = tag & 7;
+    if (wt === 0) {
+      let v;
+      [v, p] = ybReadVarint(buf, p);
+      out.push({ num, wt, val: v });
+    } else if (wt === 2) {
+      let len;
+      [len, p] = ybReadVarint(buf, p);
+      out.push({ num, wt, val: buf.subarray(p, p + len) });
+      p += len;
+    } else if (wt === 1) {
+      out.push({ num, wt, val: buf.subarray(p, p + 8) });
+      p += 8;
+    } else if (wt === 5) {
+      out.push({ num, wt, val: buf.subarray(p, p + 4) });
+      p += 4;
+    } else break;
+  }
+  return out;
+}
+const ybGetStr = (f, n) => { const x = f.find((x) => x.num === n); return x ? new TextDecoder().decode(x.val) : ''; };
+const ybGetBytes = (f, n) => { const x = f.find((x) => x.num === n); return x ? x.val : new Uint8Array(0); };
+const ybGetVarint = (f, n) => { const x = f.find((x) => x.num === n); return x ? x.val : 0; };
+
+let ybSeq = 1;
+function ybConnMsg(cmdType, cmd, msgId, module, data) {
+  const hp = [];
+  if (cmdType) hp.push(ybFieldVarint(1, cmdType));
+  if (cmd) hp.push(ybFieldStr(2, cmd));
+  hp.push(ybFieldVarint(3, ybSeq++));
+  if (msgId) hp.push(ybFieldStr(4, msgId));
+  if (module) hp.push(ybFieldStr(5, module));
+  return ybConcat([ybFieldBytes(1, ybConcat(hp)), ybFieldBytes(2, data)]);
+}
+function ybAuthFrame(botId, source, token, msgId) {
+  const ab = ybConcat([ybFieldStr(1, botId), ybFieldStr(2, source), ybFieldStr(3, token)]);
+  const db = ybConcat([ybFieldStr(1, '2.18.3'), ybFieldStr(2, 'linux'), ybFieldStr(10, '17'), ybFieldStr(24, '2026.1')]);
+  const rb = ybConcat([ybFieldStr(1, 'ybBot'), ybFieldBytes(2, ab), ybFieldBytes(3, db)]);
+  return ybConnMsg(0, 'auth-bind', msgId, 'conn_access', rb);
+}
+function ybHex(bytes) {
+  let s = '';
+  for (let i = 0; i < bytes.length; i++) s += bytes[i].toString(16).padStart(2, '0');
+  return s;
+}
+async function yuanbaoSignToken(cfg) {
+  const appKey = String(cfg.appKey || '').trim();
+  const appSecret = String(cfg.appSecret || '').trim();
+  if (!appKey || !appSecret) throw new Error('元宝机器人缺少 AppID / AppSecret');
+  const nonce = ybHex(crypto.getRandomValues(new Uint8Array(16)));
+  const timestamp = new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', '+08:00').replace(/\.\d{3}/, '');
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(appSecret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(nonce + timestamp + appKey + appSecret));
+  const signature = ybHex(new Uint8Array(sig));
+  const r = await notifyFetch(YB_API + '/api/v5/robotLogic/sign-token', {
+    headers: {
+      'content-type': 'application/json',
+      'X-AppVersion': '2.18.3',
+      'X-OperationSystem': 'linux',
+      'X-Instance-Id': '17',
+      'X-Bot-Version': '2026.1',
+    },
+    body: { app_key: appKey, nonce, signature, timestamp },
+  });
+  const j = r.json || {};
+  if (r.status >= 400 || j.code !== 0 || !j.data || !j.data.token) {
+    throw new Error('元宝换 token 失败 HTTP ' + r.status + '：' + (j.msg || r.text.slice(0, 120)));
+  }
+  return { token: j.data.token, botId: j.data.bot_id, source: j.data.source || 'web' };
+}
+async function yuanbaoPush(cfg, text) {
+  const tok = await yuanbaoSignToken(cfg);
+  return await new Promise((resolve, reject) => {
+    let settled = false;
+    let ws = null;
+    const finish = (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { if (ws && (ws.readyState === 0 || ws.readyState === 1)) ws.close(); } catch { /* ignore */ }
+      if (err) reject(err); else resolve();
+    };
+    const timer = setTimeout(() => finish(new Error('元宝推送超时')), 15000);
+    try {
+      ws = new WebSocket(YB_WS);
+    } catch (e) {
+      return finish(e);
+    }
+    ws.binaryType = 'arraybuffer';
+    const authId = 'auth_' + Date.now();
+    const qbiId = 'qbi_' + Date.now();
+    const msgId = 'msg_' + Date.now();
+    ws.addEventListener('open', () => {
+      try { ws.send(ybAuthFrame(tok.botId, tok.source, tok.token, authId)); } catch (e) { finish(e); }
+    });
+    ws.addEventListener('error', () => finish(new Error('元宝 WebSocket 连接失败')));
+    ws.addEventListener('close', () => { if (!settled) finish(new Error('元宝 WebSocket 提前断开')); });
+    ws.addEventListener('message', async (ev) => {
+      try {
+        let raw = ev.data;
+        if (typeof Blob !== 'undefined' && raw instanceof Blob) raw = await raw.arrayBuffer();
+        if (raw instanceof ArrayBuffer) raw = new Uint8Array(raw);
+        if (!(raw instanceof Uint8Array)) return;
+        const f = ybParseFields(raw);
+        const head = ybParseFields(ybGetBytes(f, 1));
+        const cmd = ybGetStr(head, 2);
+        const mid = ybGetStr(head, 4);
+        const body = ybGetBytes(f, 2);
+        if (cmd === 'auth-bind' && mid === authId) {
+          const r = ybParseFields(body);
+          if (ybGetVarint(r, 1) !== 0) return finish(new Error('元宝认证失败：' + (ybGetStr(r, 2) || '未知错误')));
+          ws.send(ybConnMsg(0, 'query_bot_info', qbiId, YB_BIZ_MODULE, ybFieldStr(1, tok.botId)));
+        } else if (cmd === 'query_bot_info' && mid === qbiId) {
+          const r = ybParseFields(body);
+          const info = ybParseFields(ybGetBytes(r, 3));
+          const owner = ybGetStr(info, 2);
+          if (!owner) return finish(new Error('元宝机器人未返回所有者账号'));
+          const txt = String(text || '').slice(0, 4000);
+          const msgBody = ybConcat([ybFieldStr(1, 'TIMTextElem'), ybFieldBytes(2, ybFieldStr(1, txt))]);
+          const biz = ybConcat([
+            ybFieldStr(1, msgId), ybFieldStr(2, owner), ybFieldStr(3, tok.botId), ybFieldBytes(5, msgBody),
+          ]);
+          ws.send(ybConnMsg(0, 'send_c2c_message', msgId, YB_BIZ_MODULE, biz));
+        } else if (cmd === 'send_c2c_message' && mid === msgId) {
+          const r = ybParseFields(body);
+          const code = ybGetVarint(r, 1);
+          if (code !== 0) return finish(new Error('元宝发送失败：' + (ybGetStr(r, 2) || ('code=' + code))));
+          finish();
+        }
+      } catch (e) {
+        finish(e);
+      }
+    });
+  });
 }
 
 /* ---- 汇总文本 ---- */
@@ -3891,6 +4088,7 @@ async function notifyRun(env, result) {
       if (!text) return null;
       if (bot.type === 'qq') await sendQQ(bot, text);
       else if (bot.type === 'bark') await sendBark(bot, text);
+      else if (bot.type === 'yuanbao') await yuanbaoPush(bot, text);
       else await sendTelegram(bot, text);
       return null;
     } catch (e) {
@@ -3907,7 +4105,7 @@ async function notifyRun(env, result) {
 /* ------------------------------------------------------------------ */
 
 /* 页面版本号：改这个就能确认线上跑的是不是新代码（问「改了怎么没生效」时先看它） */
-const BUILD = '2027-01-01';
+const BUILD = '2027.1.1-beta.1';
 
 const PAGE = `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -4905,7 +5103,7 @@ function nvNewBot(){
     id: 'bot-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6),
     name: '', type: 'telegram', enabled: true, scope: 'all', accountIds: [],
     token: '', chatId: '', appId: '', secret: '', openid: '', sandbox: false,
-    server: '', key: '',
+    server: '', key: '', appKey: '', appSecret: '',
   };
 }
 
@@ -4916,7 +5114,7 @@ function nvEsc(s){
 }
 
 function nvBotHtml(b, idx){
-  var type = b.type === 'qq' ? 'qq' : b.type === 'bark' ? 'bark' : 'telegram';
+  var type = b.type === 'qq' ? 'qq' : b.type === 'bark' ? 'bark' : b.type === 'yuanbao' ? 'yuanbao' : 'telegram';
   var acctHtml = nvAccounts.length
     ? nvAccounts.map(function(a){
         var on = (b.accountIds || []).indexOf(a.key) >= 0;
@@ -4926,7 +5124,7 @@ function nvBotHtml(b, idx){
   return '<section class="nv-bot" data-id="' + nvEsc(b.id) + '" data-idx="' + idx + '">'
     + '<div class="nv-bot-head">'
     +   '<input class="nv-bname" type="text" maxlength="40" placeholder="' + (idx + 1) + '号bot" value="' + nvEsc(b.name) + '">'
-    +   '<select class="nv-btype"><option value="telegram"' + (type === 'telegram' ? ' selected' : '') + '>Telegram</option><option value="qq"' + (type === 'qq' ? ' selected' : '') + '>QQ 机器人</option><option value="bark"' + (type === 'bark' ? ' selected' : '') + '>Bark (iOS)</option></select>'
+    +   '<select class="nv-btype"><option value="telegram"' + (type === 'telegram' ? ' selected' : '') + '>Telegram</option><option value="qq"' + (type === 'qq' ? ' selected' : '') + '>QQ 机器人</option><option value="bark"' + (type === 'bark' ? ' selected' : '') + '>Bark (iOS)</option><option value="yuanbao"' + (type === 'yuanbao' ? ' selected' : '') + '>元宝机器人</option></select>'
     +   '<label class="nv-bon"><input type="checkbox"' + (b.enabled !== false ? ' checked' : '') + '>启用</label>'
     +   '<button type="button" class="nv-bdel">删除</button>'
     + '</div>'
@@ -4942,6 +5140,10 @@ function nvBotHtml(b, idx){
     + '<div class="nv-bark"' + (type === 'bark' ? '' : ' hidden') + '>'
     +   '<div class="nv-row"><span>服务器</span><input class="nv-bark-server" type="text" placeholder="https://api.day.app" autocomplete="off" value="' + nvEsc(b.server) + '"></div>'
     +   '<div class="nv-row"><span>Device Key</span><input class="nv-bark-key" type="text" placeholder="Bark App 首页复制的那串 key" autocomplete="off" value="' + nvEsc(b.key) + '"></div>'
+    + '</div>'
+    + '<div class="nv-yb"' + (type === 'yuanbao' ? '' : ' hidden') + '>'
+    +   '<div class="nv-row"><span>AppID</span><input class="nv-yb-app" type="text" placeholder="元宝 App → 我的 Bot 里的 AppID" autocomplete="off" value="' + nvEsc(b.appKey) + '"></div>'
+    +   '<div class="nv-row"><span>AppSecret</span><input class="nv-yb-sec" type="text" placeholder="对应的 AppSecret" autocomplete="off" value="' + nvEsc(b.appSecret) + '"></div>'
     + '</div>'
     + '<div class="nv-row"><span>汇报账号</span><select class="nv-bscope"><option value="all"' + (b.scope !== 'pick' ? ' selected' : '') + '>全部账号</option><option value="pick"' + (b.scope === 'pick' ? ' selected' : '') + '>只汇报选中的</option></select></div>'
     + '<div class="nv-accts"' + (b.scope === 'pick' ? '' : ' hidden') + '>' + acctHtml + '</div>'
@@ -4960,6 +5162,7 @@ function nvRenderBots(){
       card.querySelector('.nv-tg').hidden = typeSel.value !== 'telegram';
       card.querySelector('.nv-qq').hidden = typeSel.value !== 'qq';
       card.querySelector('.nv-bark').hidden = typeSel.value !== 'bark';
+      card.querySelector('.nv-yb').hidden = typeSel.value !== 'yuanbao';
     };
     scopeSel.onchange = function(){
       card.querySelector('.nv-accts').hidden = scopeSel.value !== 'pick';
@@ -4993,6 +5196,9 @@ function nvCollectBots(){
     } else if(type === 'bark'){
       bot.server = card.querySelector('.nv-bark-server').value.trim();
       bot.key = card.querySelector('.nv-bark-key').value.trim();
+    } else if(type === 'yuanbao'){
+      bot.appKey = card.querySelector('.nv-yb-app').value.trim();
+      bot.appSecret = card.querySelector('.nv-yb-sec').value.trim();
     } else {
       bot.token = card.querySelector('.nv-tg-token').value.trim();
       bot.chatId = card.querySelector('.nv-tg-chat').value.trim();
@@ -5075,6 +5281,7 @@ if(saved) login(saved);
         <section class="nv-sec">
           <p class="nv-tip"><b>Telegram</b>：找 <b>@BotFather</b> 发 <code>/newbot</code> 拿 Token；先给 bot 发条消息，再访问 <code>api.telegram.org/bot&lt;token&gt;/getUpdates</code> 取 chat id。</p>
           <p class="nv-tip"><b>Bark（iOS）</b>：App Store 装 Bark，打开 App 首页复制推送地址里的那串 key；自建服务就把「服务器」改成你的地址（默认 <code>https://api.day.app</code>）。</p>
+          <p class="nv-tip"><b>元宝机器人</b>：在元宝 App「我的 Bot」里创建/关联 OpenClaw，复制 AppID 和 AppSecret 填进来；消息会直接推到该 Bot 的创建者（所有者）私聊。</p>
           <p class="nv-tip"><b>QQ 机器人怎么拿 OpenID</b>：本机终端跑下面这条，然后给机器人发条私聊消息，它会直接打印 OpenID。</p>
           <div class="nv-os" id="qqHelperOs">
             <button type="button" data-os="win" class="on">Windows</button>
@@ -5260,7 +5467,7 @@ export default {
           const rawId = String(b?.id || '').trim();
           const id = rawId || 'bot-' + Date.now().toString(36) + '-' + i;
           const old = prevById.get(id) || {};
-          const type = b?.type === 'qq' ? 'qq' : b?.type === 'bark' ? 'bark' : 'telegram';
+          const type = b?.type === 'qq' ? 'qq' : b?.type === 'bark' ? 'bark' : b?.type === 'yuanbao' ? 'yuanbao' : 'telegram';
           const base = {
             id,
             name: String(b?.name ?? '').trim().slice(0, 40) || (i + 1) + '号bot',
@@ -5269,6 +5476,13 @@ export default {
             scope: b?.scope === 'pick' ? 'pick' : 'all',
             accountIds: Array.isArray(b?.accountIds) ? b.accountIds.map(String).filter(Boolean) : [],
           };
+          if (type === 'yuanbao') {
+            return {
+              ...base,
+              appKey: String(b?.appKey ?? '').trim(),
+              appSecret: pick(b, 'appSecret', old),
+            };
+          }
           if (type === 'bark') {
             return {
               ...base,
@@ -5317,6 +5531,7 @@ export default {
           try {
             if (bot.type === 'qq') await sendQQ(bot, text);
             else if (bot.type === 'bark') await sendBark(bot, text);
+            else if (bot.type === 'yuanbao') await yuanbaoPush(bot, text);
             else await sendTelegram(bot, text);
             return null;
           } catch (e) {
