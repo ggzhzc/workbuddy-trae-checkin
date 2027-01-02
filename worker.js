@@ -4618,7 +4618,7 @@ async function notifyRun(env, result) {
 /* ------------------------------------------------------------------ */
 
 /* 页面版本号：改这个就能确认线上跑的是不是新代码（问「改了怎么没生效」时先看它） */
-const BUILD = '2027.1.1-beta.3';
+const BUILD = '2027.1.1-beta.4';
 
 const PAGE = `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -6169,25 +6169,12 @@ export default {
     }
   },
 
-  /** Cloudflare Cron Trigger：三个平台依次签到，互不影响 */
+  /** Cloudflare Cron Trigger：三个平台依次签到并触发通知，互不影响 */
   async scheduled(event, env, ctx) {
     ctx.waitUntil(
-      (async () => {
-        const pending = [];
-        const sink = { waitUntil: (p) => pending.push(p) };
-        for (const [mod, e] of [
-          [Trae, traeEnv(env)],
-          [WorkBuddy, wbEnv(env)],
-          [Qoder, qoderEnv(env)],
-        ]) {
-          try {
-            await mod.scheduled({}, e, sink);
-          } catch {
-            /* 一个平台整体失败不影响另一个 */
-          }
-        }
-        await Promise.allSettled(pending);
-      })()
+      runAll(env, 'https://checkin.internal', false).catch(() => {
+        /* 定时任务失败不抛出，避免 Cloudflare 反复重试 */
+      })
     );
   },
 };
