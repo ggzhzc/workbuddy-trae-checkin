@@ -903,6 +903,18 @@ async function handleRemove(request, env) {
   return json({ ok: true, removed: id });
 }
 
+/** 禁用 / 启用账号：禁用的账号不参与签到与播报，数据保留 */
+async function handleDisable(request, env) {
+  const body = await readBody(request);
+  const id = String(body.id ?? '').trim();
+  if (!id) return json({ error: '缺少 id' }, 400);
+  const acct = await getAccount(env, id);
+  if (!acct) return json({ error: '账号不存在' }, 404);
+  acct.disabled = body.disabled === undefined ? !acct.disabled : !!body.disabled;
+  await putAccount(env, acct);
+  return json({ ok: true, id, disabled: !!acct.disabled });
+}
+
 /** 改备注：昵称取不到时就靠这个，改成什么由用户定 */
 async function handleRename(request, env) {
   const body = await readBody(request);
@@ -944,6 +956,7 @@ async function handleList(request, env) {
       totalCredit: a.totalCredit ?? 0,
       totalSigned: a.totalSigned ?? 0,
       cooldownUntil: Number(a.cooldownUntil || 0) > now ? a.cooldownUntil : 0,
+      disabled: !!a.disabled,
       hasKeys: !!(a.privateKeyPem && a.publicKeyPem),
       hasDevice: !!String(a.deviceId || '').trim(),
       // 服务端当场判定，避免前端拿历史状态跨天残留
@@ -961,7 +974,7 @@ async function handleRun(request, env, force) {
   const results = [];
   for (const meta of list) {
     const a = await getAccount(env, meta.id);
-    if (!a) continue;
+    if (!a || a.disabled) continue;
     try {
       const r = await signinOne(env, a, { force });
       results.push({ ...r, credits: r.credits ?? a.credits ?? null });
@@ -1645,6 +1658,7 @@ const __mod = {
 
       if (path === '/api/list' && method === 'GET') return handleList(request, env);
       if (path === '/api/accounts/remove' && method === 'POST') return handleRemove(request, env);
+      if (path === '/api/accounts/disable' && method === 'POST') return handleDisable(request, env);
       if (path === '/api/rename' && method === 'POST') return handleRename(request, env);
       if (path === '/api/run' && method === 'POST') {
         const force = url.searchParams.get('force') === '1';
@@ -1664,7 +1678,7 @@ const __mod = {
         const list = await listAccounts(env);
         for (const meta of list) {
           const acct = await getAccount(env, meta.id);
-          if (!acct) continue;
+          if (!acct || acct.disabled) continue;
           try {
             await signinOne(env, acct, { force: false });
           } catch {
@@ -2375,6 +2389,7 @@ async function handleList(request, env) {
       total: a.total ?? null,
       balance: a.balance ?? null,
       balanceErr: a.balance == null ? (a.balanceErr ?? null) : null,
+      disabled: !!a.disabled,
       totalSigned: a.totalSigned ?? 0,
       // 永远不返回令牌，连指纹都不给
     });
@@ -2390,6 +2405,18 @@ async function handleRemove(request, env) {
   const list = (await listAccounts(env)).filter((x) => x.id !== id);
   await saveIndex(env, list);
   return json({ ok: true, removed: id });
+}
+
+/** 禁用 / 启用账号：禁用的账号不参与签到与播报，数据保留 */
+async function handleDisable(request, env) {
+  const body = await readBody(request);
+  const id = String(body.id ?? '').trim();
+  if (!id) return json({ error: '缺少 id' }, 400);
+  const acct = await getAccount(env, id);
+  if (!acct) return json({ error: '账号不存在' }, 404);
+  acct.disabled = body.disabled === undefined ? !acct.disabled : !!body.disabled;
+  await putAccount(env, acct);
+  return json({ ok: true, id, disabled: !!acct.disabled });
 }
 
 /** 改备注：登录时取不到昵称的账号，允许手动命名 */
@@ -2415,7 +2442,7 @@ async function handleRun(request, env, force) {
   const results = [];
   for (const meta of list) {
     const a = await getAccount(env, meta.id);
-    if (!a) continue;
+    if (!a || a.disabled) continue;
     try {
       const r = await signinOne(env, a, { force });
       results.push({ ...r, total: r.total ?? a.total ?? null, balance: r.balance ?? a.balance ?? null });
@@ -2469,6 +2496,7 @@ const __mod = {
       if (path === '/api/login/start' && method === 'POST') return handleLoginStart(request, env);
       if (path === '/api/login/poll' && method === 'GET') return handleLoginPoll(request, env);
       if (path === '/api/remove' && method === 'POST') return handleRemove(request, env);
+      if (path === '/api/disable' && method === 'POST') return handleDisable(request, env);
       if (path === '/api/rename' && method === 'POST') return handleRename(request, env);
       if (path === '/api/run' && method === 'POST') {
         const force = url.searchParams.get('force') === '1';
@@ -2488,7 +2516,7 @@ const __mod = {
         const list = await listAccounts(env);
         for (const meta of list) {
           const acct = await getAccount(env, meta.id);
-          if (!acct) continue;
+          if (!acct || acct.disabled) continue;
           try {
             await signinOne(env, acct, { force: false });
           } catch {
@@ -3166,6 +3194,7 @@ async function handleList(request, env) {
       today,
       signedToday: a.lastOkDate === today,
       ranToday: a.lastRun ? bjDay(a.lastRun) === today : false,
+      disabled: !!a.disabled,
       via: a.via || '',
       // 令牌永不下发
     });
@@ -3182,7 +3211,7 @@ async function handleRun(request, env, force) {
   const results = [];
   for (const meta of list) {
     const a = await getAccount(env, meta.id);
-    if (!a) continue;
+    if (!a || a.disabled) continue;
     try {
       const r = await signinOne(env, a, { force });
       results.push({ ...r, totalCredit: Number(a.totalCredit || 0) });
@@ -3205,6 +3234,18 @@ async function handleRemove(request, env) {
   const list = (await listAccounts(env)).filter((x) => x.id !== id);
   await saveIndex(env, list);
   return json({ ok: true, removed: id });
+}
+
+/** 禁用 / 启用账号：禁用的账号不参与签到与播报，数据保留 */
+async function handleDisable(request, env) {
+  const body = await readBody(request);
+  const id = String(body.id ?? '').trim();
+  if (!id) return json({ error: '缺少 id' }, 400);
+  const acct = await getAccount(env, id);
+  if (!acct) return json({ error: '账号不存在' }, 404);
+  acct.disabled = body.disabled === undefined ? !acct.disabled : !!body.disabled;
+  await putAccount(env, acct);
+  return json({ ok: true, id, disabled: !!acct.disabled });
 }
 
 async function handleRename(request, env) {
@@ -3392,6 +3433,7 @@ const __mod = {
       if (path === '/api/login/start' && method === 'POST') return handleLoginStart(request, env);
       if (path === '/api/login/poll' && method === 'GET') return handleLoginPoll(request, env);
       if (path === '/api/remove' && method === 'POST') return handleRemove(request, env);
+      if (path === '/api/disable' && method === 'POST') return handleDisable(request, env);
       if (path === '/api/rename' && method === 'POST') return handleRename(request, env);
       if (path === '/api/inspect' && method === 'GET') return handleInspect(request, env);
       if (path === '/api/run' && method === 'POST') {
@@ -3412,7 +3454,7 @@ const __mod = {
         const list = await listAccounts(env);
         for (const meta of list) {
           const acct = await getAccount(env, meta.id);
-          if (!acct) continue;
+          if (!acct || acct.disabled) continue;
           try {
             await signinOne(env, acct, { force: false });
           } catch {
@@ -4618,7 +4660,7 @@ async function notifyRun(env, result) {
 /* ------------------------------------------------------------------ */
 
 /* 页面版本号：改这个就能确认线上跑的是不是新代码（问「改了怎么没生效」时先看它） */
-const BUILD = '2027.1.1-beta.4';
+const BUILD = '2027.1.1-beta.5';
 
 const PAGE = `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -5051,6 +5093,7 @@ function bjHour(){
 }
 
 function tagTrae(a, now){
+  if(a.disabled) return '<span class="tag t-idle">已禁用</span>';
   if(a.signedToday) return '<span class="tag t-ok">已签</span>';
   if(a.cooldownUntil && a.cooldownUntil > now){
     return '<span class="tag t-warn">限流 ' + Math.ceil((a.cooldownUntil-now)/60000) + ' 分钟</span>';
@@ -5063,6 +5106,7 @@ function tagTrae(a, now){
   return '<span class="tag t-idle">今日未签</span>';
 }
 function msgTrae(a){
+  if(a.disabled) return '';
   if(a.signedToday) return a.lastState==='checked' ? (a.lastMsg||'') : '';
   if(a.lastState==='token_dead') return a.lastMsg || '';
   if(a.lastState==='pending' && a.ranToday) return a.lastMsg || '';
@@ -5072,12 +5116,14 @@ function msgTrae(a){
 }
 
 function tagWb(a){
+  if(a.disabled) return '<span class="tag t-idle">已禁用</span>';
   if(a.signedToday) return '<span class="tag t-ok">已签</span>';
   if(a.lastState==='token_dead') return '<span class="tag t-bad">令牌失效</span>';
   if(a.lastState==='error' && a.ranToday) return '<span class="tag t-bad">签到失败</span>';
   return '<span class="tag t-idle">今日未签</span>';
 }
 function msgWb(a){
+  if(a.disabled) return '';
   if(a.signedToday) return a.lastState==='checked' ? (a.lastMsg||'') : '';
   if(a.lastState==='token_dead') return a.lastMsg || '';
   if(a.lastState==='error' && a.ranToday) return a.lastMsg || '';
@@ -5085,6 +5131,7 @@ function msgWb(a){
 }
 
 function tagQoder(a, now){
+  if(a.disabled) return '<span class="tag t-idle">已禁用</span>';
   if(a.signedToday) return '<span class="tag t-ok">已签</span>';
   if(a.cooldownUntil && a.cooldownUntil > now){
     return '<span class="tag t-warn">限流 ' + Math.ceil((a.cooldownUntil-now)/60000) + ' 分钟</span>';
@@ -5098,6 +5145,7 @@ function tagQoder(a, now){
   return '<span class="tag t-idle">今日未签</span>';
 }
 function msgQoder(a){
+  if(a.disabled) return '';
   if(a.signedToday) return a.lastMsg || '';
   if(a.lastState==='token_dead' || a.lastState==='error' || a.lastState==='pending' || a.lastState==='wait'){
     return a.lastMsg || '';
@@ -5177,7 +5225,7 @@ function renderTrae(d){
   var box = $('#list-trae'), now = Date.now();
   state.data.trae = d;
   $('#lastRun-trae').textContent = lastRunOf(d.accounts);
-  $('#cntTrae').textContent = d.accounts.filter(function(a){ return a.signedToday; }).length + '/' + d.accounts.length;
+  $('#cntTrae').textContent = d.accounts.filter(function(a){ return !a.disabled && a.signedToday; }).length + '/' + d.accounts.filter(function(a){ return !a.disabled; }).length;
   if(!d.accounts.length){ box.innerHTML = '<div class="empty">还没有账号，右侧扫码添加</div>'; return; }
   box.innerHTML = '<table><thead><tr><th>备注</th><th>状态</th><th>本次</th><th>余额</th><th>上次运行</th><th></th></tr></thead><tbody>'
     + d.accounts.map(function(a){
@@ -5191,7 +5239,8 @@ function renderTrae(d){
           + '<td class="num" data-label="本次">' + gain + '</td>'
           + '<td class="num" data-label="余额">' + fmt(a.credits) + '</td>'
           + '<td class="time" data-label="上次运行">' + (a.lastRun ? esc(a.lastRun.replace('T',' ').slice(5,16)) : '—') + '</td>'
-          + '<td data-label="操作"><button data-del="trae|' + esc(a.id) + '">删除</button></td>'
+          + '<td data-label="操作"><button data-toggle="trae|' + esc(a.id) + '|' + (a.disabled ? '1' : '0') + '">' + (a.disabled ? '启用' : '禁用') + '</button>'
+            + '<button data-del="trae|' + esc(a.id) + '">删除</button></td>'
           + '</tr>';
       }).join('') + '</tbody></table>'
     + '<div class="thint">点账号名或右边的铅笔，可以改备注</div>';
@@ -5208,7 +5257,7 @@ function renderWb(d){
   });
   state.data.wb = d;
   $('#lastRun-wb').textContent = lastRunOf(d.accounts);
-  $('#cntWb').textContent = d.accounts.filter(function(a){ return a.signedToday; }).length + '/' + d.accounts.length;
+  $('#cntWb').textContent = d.accounts.filter(function(a){ return !a.disabled && a.signedToday; }).length + '/' + d.accounts.filter(function(a){ return !a.disabled; }).length;
   if(!d.accounts.length){ box.innerHTML = '<div class="empty">还没有账号，右侧扫码添加</div>'; return; }
   box.innerHTML = '<table><thead><tr><th>备注</th><th>状态</th><th>连签</th><th>余额</th><th>上次运行</th><th></th></tr></thead><tbody>'
     + d.accounts.map(function(a){
@@ -5222,7 +5271,8 @@ function renderWb(d){
           + '<td class="num" data-label="余额"' + (a.balanceErr ? ' title="' + esc(a.balanceErr) + '"' : '') + '>' + fmt(a.balance != null ? a.balance : a.total)
             + (a.balance == null && a.balanceErr ? '<div class="hint" style="margin:2px 0 0">余额未取到</div>' : '') + '</td>'
           + '<td class="time" data-label="上次运行">' + (a.lastRun ? esc(a.lastRun.replace('T',' ').slice(5,16)) : '—') + '</td>'
-          + '<td data-label="操作"><button data-del="wb|' + esc(a.id) + '">删除</button></td>'
+          + '<td data-label="操作"><button data-toggle="wb|' + esc(a.id) + '|' + (a.disabled ? '1' : '0') + '">' + (a.disabled ? '启用' : '禁用') + '</button>'
+            + '<button data-del="wb|' + esc(a.id) + '">删除</button></td>'
           + '</tr>';
       }).join('') + '</tbody></table>'
     + '<div class="thint">点账号名或右边的铅笔，可以改备注</div>';
@@ -5233,7 +5283,7 @@ function renderQoder(d){
   var box = $('#list-qoder'), now = Date.now();
   state.data.qoder = d;
   $('#lastRun-qoder').textContent = lastRunOf(d.accounts);
-  $('#cntQoder').textContent = d.accounts.filter(function(a){ return a.signedToday; }).length + '/' + d.accounts.length;
+  $('#cntQoder').textContent = d.accounts.filter(function(a){ return !a.disabled && a.signedToday; }).length + '/' + d.accounts.filter(function(a){ return !a.disabled; }).length;
   if(!d.accounts.length){ box.innerHTML = '<div class="empty">还没有账号，点右侧「添加账号（国内版）」</div>'; return; }
   var warn = '';
   box.innerHTML = warn
@@ -5250,6 +5300,7 @@ function renderQoder(d){
           + '<td class="num" data-label="累计">' + fmt(a.totalCredit) + '</td>'
           + '<td class="time" data-label="上次运行">' + (a.lastRun ? esc(a.lastRun.replace('T',' ').slice(5,16)) : '—') + '</td>'
           + '<td data-label="操作" class="ops">'
+            + '<button data-toggle="qoder|' + esc(a.id) + '|' + (a.disabled ? '1' : '0') + '">' + (a.disabled ? '启用' : '禁用') + '</button>'
             + '<button data-del="qoder|' + esc(a.id) + '">删除</button></td>'
           + '</tr>';
       }).join('') + '</tbody></table>'
@@ -5320,6 +5371,17 @@ function bindDel(){
   document.querySelectorAll('[data-rename]').forEach(function(el){
     el.onclick = function(ev){ ev.stopPropagation(); startRename(el); };
   });
+
+  document.querySelectorAll('[data-toggle]').forEach(function(b){
+    b.onclick = function(){
+      var parts = b.dataset.toggle.split('|');
+      var p = parts[0], id = parts[1], cur = parts[2] === '1';
+      b.disabled = true;
+      api(API_URL.disable[p], { method:'POST', body: JSON.stringify({ id:id, disabled: !cur }) })
+        .then(function(){ return load(p); })
+        .catch(function(e){ showErr(p, e); b.disabled = false; });
+    };
+  });
 }
 
 function renderStat(){
@@ -5327,8 +5389,9 @@ function renderStat(){
   if(!loaded.length){ $('#statAll').textContent = '—'; return; }
   var all = [];
   loaded.forEach(function(k){ all = all.concat(state.data[k].accounts || []); });
-  var signed = all.filter(function(a){ return a.signedToday; }).length;
-  $('#statAll').textContent = signed + ' / ' + all.length;
+  var active = all.filter(function(a){ return !a.disabled; });
+  var signed = active.filter(function(a){ return a.signedToday; }).length;
+  $('#statAll').textContent = signed + ' / ' + active.length;
 }
 
 /* ---------------- 加载与签到 ---------------- */
@@ -5337,6 +5400,7 @@ var API_URL = {
   list:  { trae:'/trae/api/list', wb:'/wb/api/list', qoder:'/qoder/api/list' },
   run:   { trae:'/trae/api/run?force=1', wb:'/wb/api/run?force=1', qoder:'/qoder/api/run?force=1' },
   rename:{ trae:'/trae/api/rename', wb:'/wb/api/rename', qoder:'/qoder/api/rename' },
+  disable:{ trae:'/trae/api/accounts/disable', wb:'/wb/api/disable', qoder:'/qoder/api/disable' },
   remove:{ trae:'/trae/api/accounts/remove', wb:'/wb/api/remove', qoder:'/qoder/api/remove' },
   name:  { trae:'Trae', wb:'WorkBuddy', qoder:'Qoder' }
 };
